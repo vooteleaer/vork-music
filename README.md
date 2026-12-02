@@ -3,6 +3,8 @@
 A music player for [vØrk storage](https://github.com/vooteleaer/vork-storage): the songs in your libraries, wherever they came from (a computer's folder, Explorer, a mount), encrypted and synced like everything else, played straight from the network.
 
 > A demo app of vØrk storage, the encrypted storage application of [vØrk](https://github.com/vooteleaer/vork). To try it, start with [getting started](https://github.com/vooteleaer/vork-storage/blob/main/docs/getting-started.md). It began as retifs Music, the same app for retifs, vØrk storage's predecessor; its history is kept here.
+>
+> **Get it** from the [releases](https://github.com/vooteleaer/vork-music/releases): Android (`.apk`), beside vØrk and [vØrk storage](https://github.com/vooteleaer/vork-storage/releases).
 
 It reads a library the way the [Music Assistant provider](https://github.com/vooteleaer/vork/tree/main/clients/music-assistant) does, so both show one collection:
 
