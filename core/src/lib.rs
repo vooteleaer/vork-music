@@ -439,10 +439,14 @@ impl Library {
 
     /// The files in library `ns` (records with a path: tracks and covers).
     pub fn records(&self, ns: &str) -> Result<Vec<Rec>, String> {
-        match self.request(Request::Query { ns: ns.into(), terms: vec!["has:path".into()], at: None })? {
-            Response::Records { records } => Ok(records.iter().map(|r| Rec::from_view(ns, r)).collect()),
-            other => Err(format!("unexpected answer: {other:?}")),
-        }
+        let mut c = self.client()?;
+        Ok(self.cached(&mut c, ns, vec!["has:path".into()])?.iter().map(|r| Rec::from_view(ns, r)).collect())
+    }
+
+    /// A query's answer through the program's cache: what changed since it
+    /// was last asked, not every record again.
+    fn cached(&self, c: &mut Client, ns: &str, terms: Vec<String>) -> Result<Vec<RecordView>, String> {
+        self.rt.block_on(libvork::shared_query_cache().lock().unwrap().query(c, ns, &terms)).map_err(|e| e.to_string())
     }
 
     /// Bytes `offset..offset + len` of block `cap` of a record in `ns`
