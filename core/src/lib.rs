@@ -308,7 +308,7 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
     }
     let mut albums: BTreeMap<String, Album> = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
-    for t in recs.iter().filter_map(Track::of) {
+    for (r, t) in recs.iter().filter_map(|r| Some((r, Track::of(r)?))) {
         if !seen.insert((t.ns.clone(), t.id.clone())) {
             continue;
         }
@@ -324,6 +324,12 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
         if a.cover.is_none() && !key.is_empty() {
             let found = by_key.get(&key).copied().or_else(|| by_folder.get(&(t.ns.clone(), t.folder().to_string())).map(|(_, r)| *r));
             a.cover = found.and_then(Cover::of);
+        }
+        // The cover vork-classify fetched, when the album has none of its own.
+        if a.cover.is_none() && !key.is_empty() {
+            if let Some(f) = r.int("block:cover").filter(|i| *i > 0).and_then(|i| r.blocks.get(i as usize)) {
+                a.cover = Some(Cover { ns: r.ns.clone(), thumb: f.clone(), full: f.clone() });
+            }
         }
         a.tracks.push(t);
     }
@@ -568,6 +574,19 @@ mod tests {
         assert_eq!(blood.duration(), 300);
         assert_eq!(albums[1].cover.as_ref().map(|c| c.full.as_str()), Some("ycover"));
         assert!(albums[2].cover.is_none());
+    }
+
+    #[test]
+    fn albums_without_a_cover_of_their_own_take_the_fetched_one() {
+        let recs = vec![
+            rec("music", "t1", &[("path", s("Aphex/Drukqs/01 - A.flac")), ("mime", s("audio/flac")), ("block:cover", AttrValue::Int(1))], &["c1", "fetched"]),
+            rec("music", "t2", &[("path", s("BoC/Geogaddi/01 - B.flac")), ("mime", s("audio/flac")), ("block:cover", AttrValue::Int(1))], &["c2", "fetched2"]),
+            rec("music", "i2", &[("path", s("BoC/Geogaddi/cover.jpg")), ("mime", s("image/jpeg"))], &["own"]),
+        ];
+        let albums = albums_of(&recs);
+        let cover = |n: &str| albums.iter().find(|a| a.name == n).unwrap().cover.clone().map(|c| (c.thumb, c.full));
+        assert_eq!(cover("Drukqs"), Some(("fetched".to_string(), "fetched".to_string())));
+        assert_eq!(cover("Geogaddi"), Some(("own".to_string(), "own".to_string())), "the folder's own cover first");
     }
 
     #[test]
