@@ -57,6 +57,7 @@ fn track_json(t: &Track) -> Value {
         "ns": t.ns, "id": t.id, "title": t.title, "artist": t.artist, "album": t.album,
         "albumartist": t.albumartist, "track": t.track, "disc": t.disc, "year": t.year,
         "genre": t.genre, "duration": t.duration, "cap": t.cap, "mime": t.mime, "favorite": t.favorite,
+        "clipStart": t.start_ms, "clipEnd": t.end_ms,
     })
 }
 

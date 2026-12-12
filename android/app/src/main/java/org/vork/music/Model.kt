@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,9 @@ data class Track(
     val cap: String,
     val mime: String,
     val favorite: Boolean,
+    /** A track in a whole-album file: its start and end there in ms (end null: to the file's end). */
+    val clipStartMs: Long? = null,
+    val clipEndMs: Long? = null,
 ) {
     val key: String get() = "$ns|$id"
 
@@ -60,9 +64,16 @@ data class Track(
             .setIsBrowsable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
             .build()
+        val clip = clipStartMs?.let { start ->
+            MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(start)
+                .setEndPositionMs(clipEndMs ?: C.TIME_END_OF_SOURCE)
+                .build()
+        }
         return MediaItem.Builder()
             .setMediaId(key)
             .setUri(uri)
+            .apply { if (clip != null) setClippingConfiguration(clip) }
             .setMimeType(mime.ifEmpty { null })
             .setMediaMetadata(meta)
             .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
@@ -87,6 +98,8 @@ data class Track(
             cap = j.getString("cap"),
             mime = j.optString("mime"),
             favorite = j.optBoolean("favorite"),
+            clipStartMs = if (j.isNull("clipStart") || !j.has("clipStart")) null else j.optLong("clipStart"),
+            clipEndMs = if (j.isNull("clipEnd") || !j.has("clipEnd")) null else j.optLong("clipEnd"),
         )
     }
 }

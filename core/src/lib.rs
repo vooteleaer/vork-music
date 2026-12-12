@@ -200,6 +200,16 @@ pub struct Track {
     pub mime: String,
     pub path: String,
     pub favorite: bool,
+    /// A track in a whole-album file: its start and end there in ms (from
+    /// the cue sheet beside it; the end None for the last). Its `id` is then
+    /// `<record>#<n>`.
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+}
+
+/// The record a track's `id` is in (a cue track's is `<record>#<n>`).
+pub fn record_id(id: &str) -> &str {
+    id.split_once('#').map(|(r, _)| r).unwrap_or(id)
 }
 
 impl Track {
@@ -228,7 +238,33 @@ impl Track {
             mime: r.mime(),
             path,
             favorite: r.favorite(),
+            start_ms: None,
+            end_ms: None,
         })
+    }
+
+    /// A whole-album file's tracks, as its cue sheet cuts it.
+    fn parts(self, sheet: &libvork::cue::Sheet) -> Vec<Track> {
+        let whole_ms = self.duration.map(|d| d * 1000);
+        let album = sheet.title.clone().or_else(|| self.album.clone());
+        let albumartist = sheet.performer.clone().or_else(|| self.albumartist.clone());
+        sheet
+            .parts
+            .iter()
+            .map(|p| Track {
+                id: format!("{}#{}", self.id, p.n),
+                title: p.title.clone().unwrap_or_else(|| format!("Track {}", p.n)),
+                artist: p.performer.clone().or_else(|| albumartist.clone()).unwrap_or_else(|| self.artist.clone()),
+                album: album.clone(),
+                albumartist: albumartist.clone(),
+                track: Some(p.n as i64),
+                disc: None,
+                duration: p.end_ms.or(whole_ms).map(|e| ((e - p.start_ms) as f64 / 1000.0).round() as i64),
+                start_ms: Some(p.start_ms),
+                end_ms: p.end_ms,
+                ..self.clone()
+            })
+            .collect()
     }
 
     fn folder(&self) -> &str {
@@ -306,9 +342,24 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
             }
         }
     }
+    // Cue sheets: a whole album in one file goes in as its tracks.
+    let mut sheets: HashMap<String, Vec<libvork::cue::Sheet>> = HashMap::new();
+    for r in recs {
+        if let Some(sh) = r.text("cue.tracks").and_then(|t| libvork::cue::Sheet::new(&r.path(), r.text("cue.title"), r.text("cue.performer"), r.text("cue.file"), &t)) {
+            sheets.entry(r.ns.clone()).or_default().push(sh);
+        }
+    }
+    let none = Vec::new();
+    let tracks = recs.iter().filter_map(|r| Some((r, Track::of(r)?))).flat_map(|(r, t)| {
+        let in_ns = sheets.get(&r.ns).unwrap_or(&none);
+        match libvork::cue::sheet_for(&t.path, t.duration.map(|d| d as f64), in_ns) {
+            Some(sh) => t.parts(sh).into_iter().map(|p| (r, p)).collect::<Vec<_>>(),
+            None => vec![(r, t)],
+        }
+    });
     let mut albums: BTreeMap<String, Album> = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
-    for (r, t) in recs.iter().filter_map(|r| Some((r, Track::of(r)?))) {
+    for (r, t) in tracks {
         if !seen.insert((t.ns.clone(), t.id.clone())) {
             continue;
         }
@@ -481,7 +532,8 @@ impl Library {
 
     pub fn set_favorite(&self, ns: &str, id: &str, on: bool) -> Result<(), String> {
         let (attrs, unset) = if on { (vec![("favorite".to_string(), AttrValue::Bool(true))], vec![]) } else { (vec![], vec!["favorite".to_string()]) };
-        self.request(Request::RecordSet { ns: ns.into(), id: id.into(), attrs, unset, data: None }).map(|_| ())
+        // A cue track's favourite is its file's.
+        self.request(Request::RecordSet { ns: ns.into(), id: record_id(id).into(), attrs, unset, data: None }).map(|_| ())
     }
 
     /// Each library's change count: a front end reads again when these differ.
@@ -587,6 +639,27 @@ mod tests {
         let cover = |n: &str| albums.iter().find(|a| a.name == n).unwrap().cover.clone().map(|c| (c.thumb, c.full));
         assert_eq!(cover("Drukqs"), Some(("fetched".to_string(), "fetched".to_string())));
         assert_eq!(cover("Geogaddi"), Some(("own".to_string(), "own".to_string())), "the folder's own cover first");
+    }
+
+    #[test]
+    fn a_whole_album_file_is_cut_into_its_cue_tracks() {
+        let tracks = r#"[{"n":1,"title":"Tempi moderni","performer":"Finisterre","start":0},{"n":2,"title":"Wittgenstein mon amour","performer":"","start":312493},{"n":3,"title":"Phaedra","performer":"","start":600000}]"#;
+        let recs = vec![
+            rec("music", "w1", &[("path", s("Finisterre/In ogni luogo/Finisterre - In Ogni Luogo - 01 - Tempi moderni.flac")), ("mime", s("audio/flac")), ("audio.album", s("Sony Mini LP 2011)")), ("duration", AttrValue::Int(2400))], &["cap"]),
+            rec("music", "c1", &[("path", s("Finisterre/In ogni luogo/Finisterre - In ogni luogo.cue")), ("mime", s("application/x-cue")), ("cue.title", s("In ogni luogo")), ("cue.performer", s("Finisterre")), ("cue.tracks", s(tracks))], &["cuecap"]),
+        ];
+        let albums = albums_of(&recs);
+        assert_eq!(albums.len(), 1);
+        let a = &albums[0];
+        assert_eq!((a.name.as_str(), a.artist.as_str()), ("In ogni luogo", "Finisterre"));
+        let titles: Vec<&str> = a.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Tempi moderni", "Wittgenstein mon amour", "Phaedra"]);
+        let t = &a.tracks[1];
+        assert_eq!((t.id.as_str(), t.cap.as_str(), t.track), ("w1#2", "cap", Some(2)));
+        assert_eq!((t.start_ms, t.end_ms, t.duration), (Some(312_493), Some(600_000), Some(288)));
+        assert_eq!((a.tracks[2].end_ms, a.tracks[2].duration), (None, Some(1800)), "the last runs to the file's end");
+        assert_eq!(record_id("w1#2"), "w1");
+        assert_eq!(record_id("w1"), "w1");
     }
 
     #[test]
