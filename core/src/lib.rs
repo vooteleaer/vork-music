@@ -24,7 +24,7 @@ pub const ME: &str = "me";
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wav", "aif", "aiff", "alac", "wma", "ape", "wv", "mka", "dsf"];
 const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 /// Names a folder's cover goes by, the first preferred.
-const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart"];
+const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "artist"];
 
 /// A record as read: where it lives, its attributes and blocks.
 #[derive(Debug, Clone, PartialEq)]
@@ -312,6 +312,9 @@ pub struct Album {
     pub artist: String,
     pub year: Option<i64>,
     pub cover: Option<Cover>,
+    /// A picture of its artist: `folder.jpg` (or `artist.jpg`, …) in the
+    /// folder above the album's, when that folder is named for the artist.
+    pub artist_cover: Option<Cover>,
     /// In play order: disc, track, title.
     pub tracks: Vec<Track>,
 }
@@ -370,11 +373,18 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
             }
             None => (String::new(), "Other tracks".to_string(), String::new()),
         };
-        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), name, artist, year: None, cover: None, tracks: Vec::new() });
+        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), name, artist, year: None, cover: None, artist_cover: None, tracks: Vec::new() });
         a.year = a.year.or(t.year);
         if a.cover.is_none() && !key.is_empty() {
             let found = by_key.get(&key).copied().or_else(|| by_folder.get(&(t.ns.clone(), t.folder().to_string())).map(|(_, r)| *r));
             a.cover = found.and_then(Cover::of);
+        }
+        if a.artist_cover.is_none() && !key.is_empty() {
+            if let Some((above, name)) = t.folder().rsplit_once('/').map(|(above, _)| above).map(|above| (above, above.rsplit('/').next().unwrap_or(above))) {
+                if name.eq_ignore_ascii_case(&a.artist) {
+                    a.artist_cover = by_folder.get(&(t.ns.clone(), above.to_string())).and_then(|(_, r)| Cover::of(r));
+                }
+            }
         }
         // The cover vork-classify fetched, when the album has none of its own.
         if a.cover.is_none() && !key.is_empty() {
@@ -660,6 +670,20 @@ mod tests {
         assert_eq!((a.tracks[2].end_ms, a.tracks[2].duration), (None, Some(1800)), "the last runs to the file's end");
         assert_eq!(record_id("w1#2"), "w1");
         assert_eq!(record_id("w1"), "w1");
+    }
+
+    #[test]
+    fn albums_carry_their_artists_folder_picture() {
+        let recs = vec![
+            rec("music", "t1", &[("path", s("Asia/Aqua/01 - Aqua.mp3")), ("mime", s("audio/mpeg"))], &["c1"]),
+            rec("music", "i1", &[("path", s("Asia/folder.jpg")), ("mime", s("image/jpeg"))], &["asia"]),
+            rec("music", "t2", &[("path", s("Various/Hits/01 - A.mp3")), ("mime", s("audio/mpeg")), ("audio.albumartist", s("Someone"))], &["c2"]),
+            rec("music", "i2", &[("path", s("Various/folder.jpg")), ("mime", s("image/jpeg"))], &["various"]),
+        ];
+        let albums = albums_of(&recs);
+        let pic = |n: &str| albums.iter().find(|a| a.name == n).unwrap().artist_cover.clone().map(|c| c.full);
+        assert_eq!(pic("Aqua"), Some("asia".to_string()));
+        assert_eq!(pic("Hits"), None, "a folder not named for the artist is not theirs");
     }
 
     #[test]

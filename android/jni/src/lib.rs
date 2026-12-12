@@ -65,6 +65,7 @@ fn album_json(a: &Album) -> Value {
     json!({
         "key": a.key, "name": a.name, "artist": a.artist, "year": a.year,
         "cover": a.cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
+        "artistCover": a.artist_cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
         "tracks": a.tracks.iter().map(track_json).collect::<Vec<_>>(),
     })
 }

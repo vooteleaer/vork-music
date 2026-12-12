@@ -127,6 +127,8 @@ data class Album(
     val year: Int?,
     val cover: Cover?,
     val tracks: List<Track>,
+    /** A picture of its artist (their folder's own). */
+    val artistCover: Cover? = null,
 ) {
     val duration: Long get() = tracks.sumOf { it.duration ?: 0 }
     val libraries: Set<String> get() = tracks.map { it.ns }.toSet()
@@ -142,6 +144,7 @@ data class Album(
                 year = j.int("year"),
                 cover = c?.let { Cover(it.getString("ns"), it.getString("thumb"), it.getString("full")) },
                 tracks = (0 until t.length()).map { Track.of(t.getJSONObject(it)) },
+                artistCover = j.optJSONObject("artistCover")?.let { Cover(it.getString("ns"), it.getString("thumb"), it.getString("full")) },
             )
         }
     }
@@ -253,7 +256,8 @@ class Collection(private val context: Context) {
 
 /** Artists: the album artists, each with their albums. */
 data class Artist(val name: String, val albums: List<Album>) {
-    val cover: Cover? get() = albums.firstNotNullOfOrNull { it.cover }
+    /** Their own picture, else their newest album's cover. */
+    val cover: Cover? get() = albums.firstNotNullOfOrNull { it.artistCover } ?: albums.lastOrNull { it.cover != null }?.cover
 
     companion object {
         fun of(albums: List<Album>): List<Artist> = albums.filter { it.key.isNotEmpty() }
