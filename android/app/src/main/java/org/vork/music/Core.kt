@@ -14,6 +14,8 @@ object Core {
 
     /** `vork`: the class whose static `connect()` gives connections. */
     external fun init(vork: Class<*>)
+    /** Keeps the query cache in [path] across starts (ADR-0040). */
+    external fun keepQueryCache(path: String)
     /** The libraries this app may use: `[{name, writable}]`, or `{"error"}`. */
     external fun libraries(): String
     /** The albums of library `ns`, each with its tracks and cover, or `{"error"}`. */

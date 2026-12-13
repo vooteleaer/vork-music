@@ -172,3 +172,12 @@ pub extern "system" fn Java_org_vork_music_Core_waitChange<'l>(mut env: JNIEnv<'
     let changed = with(|l| l.wait_change(&mut known, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
     out(&mut env, json!({ "changed": changed, "known": known }).to_string())
 }
+
+/// Keeps libvork's query cache in `path` (the app's cache folder), so the
+/// next start asks vorkd only what changed since (ADR-0040).
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_keepQueryCache<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) {
+    if let Ok(path) = env.get_string(&path) {
+        libvork::keep_query_cache(std::path::PathBuf::from(String::from(path)));
+    }
+}
