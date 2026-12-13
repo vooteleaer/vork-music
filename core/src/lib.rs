@@ -386,6 +386,12 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
                 }
             }
         }
+        // The artist's photo vork-classify fetched, when their folder has none.
+        if a.artist_cover.is_none() && !key.is_empty() {
+            if let Some(f) = r.int("block:artist").filter(|i| *i > 0).and_then(|i| r.blocks.get(i as usize)) {
+                a.artist_cover = Some(Cover { ns: r.ns.clone(), thumb: f.clone(), full: f.clone() });
+            }
+        }
         // The cover vork-classify fetched, when the album has none of its own.
         if a.cover.is_none() && !key.is_empty() {
             if let Some(f) = r.int("block:cover").filter(|i| *i > 0).and_then(|i| r.blocks.get(i as usize)) {
@@ -684,6 +690,12 @@ mod tests {
         let pic = |n: &str| albums.iter().find(|a| a.name == n).unwrap().artist_cover.clone().map(|c| c.full);
         assert_eq!(pic("Aqua"), Some("asia".to_string()));
         assert_eq!(pic("Hits"), None, "a folder not named for the artist is not theirs");
+    }
+
+    #[test]
+    fn albums_carry_the_fetched_artist_photo() {
+        let recs = vec![rec("music", "t1", &[("path", s("Asia/Aqua/01 - Aqua.mp3")), ("mime", s("audio/mpeg")), ("block:artist", AttrValue::Int(1))], &["c1", "photo"])];
+        assert_eq!(albums_of(&recs)[0].artist_cover.clone().map(|c| c.full), Some("photo".to_string()));
     }
 
     #[test]
