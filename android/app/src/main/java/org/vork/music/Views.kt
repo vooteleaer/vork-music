@@ -52,6 +52,10 @@ object Spec {
     fun songs(search: String, starred: Boolean = false): JSONObject = JSONObject().put("songs", search).apply { if (starred) put("starred", true) }
     /** Every audio file with a path, derived keys or not: for a count only (Review Focus 1). */
     fun files(): JSONObject = JSONObject().put("files", true)
+    /** The [files] with derived keys (any `file.kind`): files less these are not yet sorted. Count only. */
+    fun kinded(): JSONObject = JSONObject().put("kinded", true)
+    /** One album's tracks (`audio.albumkey` [group]), count only: its version moves on any change to them. */
+    fun album(group: String): JSONObject = JSONObject().put("album", group)
     /** For a count only: opened with a window of length 0. */
     fun library(): JSONObject = JSONObject().put("library", true)
 }
@@ -154,8 +158,8 @@ class RowSource(
     fun indexOf(library: String, id: String, near: Int): Int? =
         rows.entries.filter { it.value.library == library && it.value.id == id }.minByOrNull { kotlin.math.abs(it.key - near) }?.key
 
-    /** A count only (`{"library":true}`, `{"files":true}`): no rows, its waits ask for none. */
-    private val countOnly = spec.optBoolean("library") || spec.optBoolean("files")
+    /** A count only (`library`, `files`, `kinded`, `album`): no rows, its waits ask for none. */
+    private val countOnly = spec.optBoolean("library") || spec.optBoolean("files") || spec.optBoolean("kinded") || spec.has("album")
 
     /** How many pages hold rows now. */
     fun heldPages(): Int = rows.keys.map { it / pageSize }.toSet().size

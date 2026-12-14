@@ -36,6 +36,12 @@ pub enum Spec {
     /// library whose owner's extractor is older has these but no music
     /// (Review Focus 1).
     Files,
+    /// The [`Spec::Files`] that carry derived keys (`file.kind`, music or
+    /// not), for a count: files less these are the unsorted ones.
+    Kinded,
+    /// One album's tracks (`audio.albumkey`), for a count: its version moves
+    /// on any change to them (an open album screen reads itself again).
+    Album { group: String },
 }
 
 /// A group view the app opens.
@@ -82,6 +88,12 @@ pub fn view_request(libraries: &[String], spec: &Spec, pos: u64, len: u64) -> Re
         }
         Spec::Library => (terms_with(vec![]), 0),
         Spec::Files => (strings(FILE_TERMS), 0),
+        Spec::Kinded => {
+            let mut t = strings(FILE_TERMS);
+            t.push("has:file.kind".to_string());
+            (t, 0)
+        }
+        Spec::Album { group } => (terms_with(vec![quoted("audio.albumkey", group)]), 0),
     };
     Request::ViewOpen {
         libraries: libraries.to_vec(),
@@ -275,6 +287,31 @@ mod tests {
         let Request::ViewOpen { terms, window, .. } = view_request(&libs(), &Spec::Files, 0, 200) else { panic!() };
         assert_eq!(terms, vec!["has:path", "mime^=audio/"]);
         assert!(!terms.iter().any(|t| t.starts_with("file.kind")), "files without derived keys count too");
+        assert_eq!(window, WindowSpec::Start { pos: 0, len: 0 });
+    }
+
+    /// Review Focus 1: audio files without derived keys are the files less those with a `file.kind`,
+    /// so a library of audiobooks with current keys has none unsorted.
+    #[test]
+    fn unsorted_audio_is_files_less_kinded() {
+        let terms = |spec: &Spec| match view_request(&libs(), spec, 0, 200) {
+            Request::ViewOpen { terms, window, .. } => {
+                assert_eq!(window, WindowSpec::Start { pos: 0, len: 0 });
+                terms
+            }
+            _ => panic!(),
+        };
+        let files = terms(&Spec::Files);
+        let kinded = terms(&Spec::Kinded);
+        assert_eq!(kinded[..files.len()], files[..], "the same audio filter");
+        assert_eq!(kinded[files.len()..], ["has:file.kind".to_string()]);
+    }
+
+    /// Review Focus 4: an open album follows its tracks (any change, not just its representative's).
+    #[test]
+    fn album_count_view_follows_its_tracks() {
+        let Request::ViewOpen { terms, window, .. } = view_request(&libs(), &Spec::Album { group: "a\u{1f}b\u{1f}2019".into() }, 0, 200) else { panic!() };
+        assert_eq!(terms, vec!["file.kind=music".to_string(), "audio.albumkey=\"a\u{1f}b\u{1f}2019\"".to_string()]);
         assert_eq!(window, WindowSpec::Start { pos: 0, len: 0 });
     }
 

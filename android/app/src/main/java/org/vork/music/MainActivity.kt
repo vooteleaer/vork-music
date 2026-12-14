@@ -358,7 +358,7 @@ fun Drawer(collection: Collection, letIn: () -> Unit) {
                     val text = when {
                         counts == null -> access
                         counts.first > 0 -> "$access · ${counts.first} song(s)"
-                        counts.second > 0 -> "$access · ${counts.second} song(s), not yet sorted (its owner's vork-extractd is older)"
+                        counts.second > 0 -> "$access · ${counts.second} file(s) not yet sorted (its owner's vork-extractd is older)"
                         else -> "$access · no songs"
                     }
                     Text(text, style = MaterialTheme.typography.bodySmall)

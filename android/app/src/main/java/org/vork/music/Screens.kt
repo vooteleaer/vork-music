@@ -104,6 +104,9 @@ fun CoverImage(cover: Cover?, size: Dp, modifier: Modifier = Modifier) {
  */
 @Composable
 fun LoadVisible(source: Any, visible: () -> List<Int>, collection: Collection) {
+    // Its error goes once a read works again.
+    val trouble = remember(source) { collection.Trouble() }
+    DisposableEffect(source) { onDispose { trouble.over() } }
     LaunchedEffect(source) {
         snapshotFlow {
             val v = when (source) {
@@ -120,10 +123,11 @@ fun LoadVisible(source: Any, visible: () -> List<Int>, collection: Collection) {
                         is RowSource -> if (i < source.total && source.get(i) == null) source.ensure(i)
                         is GroupSource -> if (i < source.total && source.get(i) == null) source.ensure(i)
                     }
+                    trouble.over()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    collection.error = e.message ?: e.toString()
+                    trouble.show(e)
                 }
             }
         }
@@ -210,14 +214,8 @@ fun ArtistScreen(key: String, collection: Collection, actions: TrackActions) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val source = remember(key, collection.generation) { collection.groups(GroupSpec.artistAlbums(key)) }
     DisposableEffect(source) { onDispose { collection.release(source) } }
+    // Opened by its follow loop (again later if that fails), while on screen.
     LaunchedEffect(source) {
-        try {
-            source.open()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            collection.error = e.message ?: e.toString()
-        }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { collection.follow(source) }
     }
     // Their albums, read when played.
@@ -243,11 +241,21 @@ fun ArtistScreen(key: String, collection: Collection, actions: TrackActions) {
  */
 @Composable
 fun AlbumScreen(group: String, collection: Collection, playing: Playing, actions: TrackActions) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val g = collection.albums?.let { it.version; it.find(group) }
     val stamp = g?.let { "${it.count}|${it.first.library}|${it.first.id}|${it.first.attrs}" }
+    // Its tracks, counted: the view's version moves on a change to any of them
+    // (a star set elsewhere on a track that isn't the group's representative).
+    val tracksView = remember(group, collection.generation) { collection.rows(Spec.album(group)) }
+    DisposableEffect(tracksView) { onDispose { collection.release(tracksView) } }
+    LaunchedEffect(tracksView) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { collection.follow(tracksView) }
+    }
+    // Opening it (0 to 1) is no change.
+    val changes = tracksView.version.coerceAtLeast(1)
     var album by remember(group) { mutableStateOf(collection.albumCache[group]) }
     var read by remember(group) { mutableStateOf(album != null) }
-    LaunchedEffect(group, stamp, collection.generation, collection.stars) {
+    LaunchedEffect(group, stamp, collection.generation, collection.stars, changes) {
         collection.readAlbum(group)?.let { album = it }
         read = true
     }

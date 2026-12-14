@@ -119,7 +119,7 @@ fn groups_json(g: &Groups) -> Value {
 }
 
 /// A row view's spec as Kotlin gives it: `{"songs": "<search>", "starred"?: true}`,
-/// `{"library": true}` or `{"files": true}`.
+/// `{"library": true}`, `{"files": true}`, `{"kinded": true}` or `{"album": "<audio.albumkey>"}`.
 fn spec_of(v: &Value) -> Result<Spec, String> {
     if let Some(search) = v["songs"].as_str() {
         Ok(Spec::Songs { search: search.to_string(), starred: v["starred"].as_bool() == Some(true) })
@@ -127,6 +127,10 @@ fn spec_of(v: &Value) -> Result<Spec, String> {
         Ok(Spec::Library)
     } else if v["files"].as_bool() == Some(true) {
         Ok(Spec::Files)
+    } else if v["kinded"].as_bool() == Some(true) {
+        Ok(Spec::Kinded)
+    } else if let Some(group) = v["album"].as_str() {
+        Ok(Spec::Album { group: group.to_string() })
     } else {
         Err("unknown view spec".into())
     }

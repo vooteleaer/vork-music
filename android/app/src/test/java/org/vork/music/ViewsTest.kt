@@ -251,11 +251,31 @@ class ViewsTest {
         assertEquals(30, count.total)
     }
 
+    /** An open album's count view and the unsorted counts ask for no rows; the album's version moves on a change to any of its tracks. */
+    @Test
+    fun album_and_kinded_counts_wait_for_no_rows() = runBlocking {
+        val api = FakeApi(12)
+        val album = RowSource(listOf("lib"), Spec.album("k"), api, 200, 8, Dispatchers.Unconfined)
+        val kinded = RowSource(listOf("lib"), Spec.kinded(), api, 200, 8, Dispatchers.Unconfined)
+        album.open()
+        kinded.open()
+        val before = album.version
+        // A star on a track: an update op, no rows asked.
+        api.history[api.version] = JSONObject().put("op", "update").put("pos", 3).put("row", JSONObject.NULL)
+        api.version++
+        album.waitAndApply(10)
+        kinded.waitAndApply(10)
+        assertEquals(listOf(0L, 0L), api.waitLens)
+        assertTrue(album.version > before)
+    }
+
     @Test
     fun specs_are_the_json_the_core_takes() {
         assertEquals("""{"songs":"love"}""", Spec.songs("love").toString())
         Spec.songs("", starred = true).let { assertEquals("", it.getString("songs")); assertTrue(it.getBoolean("starred")) }
         assertEquals("""{"files":true}""", Spec.files().toString())
+        assertEquals("""{"kinded":true}""", Spec.kinded().toString())
+        assertEquals("""{"album":"k"}""", Spec.album("k").toString())
         assertEquals("""{"library":true}""", Spec.library().toString())
         assertEquals("""{"albums":"x"}""", GroupSpec.albums("x").toString())
         assertEquals("""{"artists":""}""", GroupSpec.artists("").toString())

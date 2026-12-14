@@ -272,9 +272,20 @@ class Collection(private val context: Context) {
         private set
     var songs by mutableStateOf<RowSource?>(null)
         private set
-    private var countViews by mutableStateOf<Map<String, Pair<RowSource, RowSource>>>(emptyMap())
-    /** Per library: its music files with derived keys, and all its audio files with a path. */
-    val counts: Map<String, Pair<Int, Int>> by derivedStateOf { countViews.mapValues { (_, v) -> v.first.total to v.second.total } }
+    /** A library's count views: its music, its audio files, and those of them with derived keys. */
+    private class Counts(val keyed: RowSource, val files: RowSource, val kinded: RowSource) {
+        val all get() = listOf(keyed, files, kinded)
+    }
+    private var countViews by mutableStateOf<Map<String, Counts>>(emptyMap())
+    /**
+     * Per library, once counted: its music files with derived keys, and its
+     * audio files without derived keys (not yet sorted: an older
+     * vork-extractd, or its first pass not there yet; audiobooks with keys
+     * are not among them).
+     */
+    val counts: Map<String, Pair<Int, Int>> by derivedStateOf {
+        countViews.filterValues { c -> c.all.all { it.version > 0 } }.mapValues { (_, c) -> c.keyed.total to (c.files.total - c.kinded.total).coerceAtLeast(0) }
+    }
     /** The search the lists are open with, and whether Songs shows only the starred. */
     var search by mutableStateOf("")
         private set
@@ -326,21 +337,31 @@ class Collection(private val context: Context) {
         stars += 1
     }
 
+    /** The error the last album read showed (gone when one works again). */
+    private val albumTrouble = Trouble()
+
     /** The album of `group` in the libraries shown, read now (null: none, or an error, shown). */
     suspend fun readAlbum(group: String): Album? {
         val libs = shownJson
         val answer = core { Core.album(libs, group) }
-        if (answer == "null") return null
-        val j = JSONObject(answer)
-        if (j.has("error")) {
-            error = j.optString("error")
+        if (answer == "null") {
+            albumTrouble.over()
             return null
         }
+        val j = JSONObject(answer)
+        if (j.has("error")) {
+            albumTrouble.show(j.optString("error"))
+            return null
+        }
+        albumTrouble.over()
         return Album.of(j).also { albumCache[group] = it }
     }
 
     /** A group view of the libraries shown (an artist's albums): [release] it when its screen leaves. */
     fun groups(spec: JSONObject): GroupSource = GroupSource(shown, spec)
+
+    /** A row view of the libraries shown (an open album's count): [release] it when its screen leaves. */
+    fun rows(spec: JSONObject): RowSource = RowSource(shown, spec)
 
     /** Lets a view go, off Main. */
     fun release(source: Any) {
@@ -352,6 +373,19 @@ class Collection(private val context: Context) {
                     is GroupSource -> source.release()
                 }
             }
+        }
+    }
+
+    /** Opens [source] with [open] now; if that fails, the error shows and its follow loop opens it later. */
+    private suspend fun tryOpen(source: Any, open: suspend () -> Unit) {
+        val trouble = troubles.getOrPut(source) { Trouble() }
+        try {
+            open()
+            trouble.over()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            trouble.show(e)
         }
     }
 
@@ -371,53 +405,52 @@ class Collection(private val context: Context) {
         albumCache.clear()
         Pictures.clear()
         reading = "Reading libraries…"
-        val fresh = ArrayList<Any>()
-        val oldCounts = countViews.values.toList()
         try {
-            openLists(fresh)
+            openLists()
             // Every library's counts (hidden ones too, to say what's in them).
+            val old = countViews.values.toList()
             val counts = libraries.associate { l ->
-                l.name to (RowSource(listOf(l.name), Spec.library()).also { fresh += it } to RowSource(listOf(l.name), Spec.files()).also { fresh += it })
-            }
-            for ((k, f) in counts.values) {
-                k.open()
-                f.open()
+                val one = listOf(l.name)
+                l.name to Counts(RowSource(one, Spec.library()), RowSource(one, Spec.files()), RowSource(one, Spec.kinded()))
             }
             countViews = counts
-            fresh.clear()
-            oldCounts.forEach { (k, f) -> release(k); release(f) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: e.toString()
+            old.forEach { c -> c.all.forEach { release(it) } }
+            for (c in counts.values) for (v in c.all) tryOpen(v) { v.open() }
         } finally {
-            fresh.forEach { release(it) }
             reading = null
             generation += 1
         }
     }
 
-    /** Opens the lists (albums, artists, songs) of the libraries shown, with the search, and lets the old ones go. */
-    private suspend fun openLists(fresh: MutableList<Any>) {
+    /**
+     * Opens the lists (albums, artists, songs) of the libraries shown, with
+     * the search, and lets the old ones go. Each is held as soon as it is
+     * made: one that fails to open is opened by its follow loop later.
+     */
+    private suspend fun openLists() {
         val names = shown
         val old = listOfNotNull(albums, artists, songs)
-        val al = GroupSource(names, GroupSpec.albums(search)).also { fresh += it }
-        val ar = GroupSource(names, GroupSpec.artists(search)).also { fresh += it }
-        val so = RowSource(names, Spec.songs(search, starredOnly)).also { fresh += it }
-        if (names.isNotEmpty()) {
-            al.open()
-            if (al.total > 0) Startup.firstAlbums()
+        if (names.isEmpty()) {
+            albums = null
+            artists = null
+            songs = null
+            old.forEach { release(it) }
+            return
         }
+        val al = GroupSource(names, GroupSpec.albums(search))
+        val ar = GroupSource(names, GroupSpec.artists(search))
+        val so = RowSource(names, Spec.songs(search, starredOnly))
         albums = al
-        if (names.isNotEmpty()) ar.open()
         artists = ar
-        if (names.isNotEmpty()) {
+        songs = so
+        old.forEach { release(it) }
+        tryOpen(al) { al.open() }
+        if (al.total > 0) Startup.firstAlbums()
+        tryOpen(ar) { ar.open() }
+        tryOpen(so) {
             so.open()
             so.ensure(0)
         }
-        songs = so
-        fresh.removeAll(listOf(al, ar, so))
-        old.forEach { release(it) }
     }
 
     /** Opens the lists anew with a search (words, all must match) and Songs' starred filter. */
@@ -425,33 +458,38 @@ class Collection(private val context: Context) {
         if (search == this.search && starredOnly == this.starredOnly) return@withLock
         this.search = search
         this.starredOnly = starredOnly
-        val fresh = ArrayList<Any>()
+        reading = "Searching…"
         try {
-            openLists(fresh)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: e.toString()
+            openLists()
         } finally {
-            fresh.forEach { release(it) }
+            reading = null
             generation += 1
         }
     }
 
-    /** Waits on [s] while it's open, applying what it says (none if it never opened). */
-    suspend fun follow(s: RowSource) = keep(s, { s.closed || s.version == 0 }) { s.waitAndApply(60_000) }
+    /**
+     * Waits on [s] while it's held, applying what it says; opens it first if
+     * that hasn't worked yet ([rows]: and reads its first page).
+     */
+    suspend fun follow(s: RowSource, rows: Boolean = false) = keep(s, { s.closed }) {
+        if (s.version == 0) {
+            s.open()
+            if (rows) s.ensure(0)
+        } else {
+            s.waitAndApply(60_000)
+        }
+    }
 
-    suspend fun follow(g: GroupSource) = keep(g, { g.closed || g.version == 0 }) { g.waitAndApply(60_000) }
+    suspend fun follow(g: GroupSource) = keep(g, { g.closed }) {
+        if (g.version == 0) g.open() else g.waitAndApply(60_000)
+    }
 
     /** Follows every view held, until cancelled (a new [generation], or the app leaves the screen). */
     suspend fun followAll() = coroutineScope {
         albums?.let { g -> launch { follow(g) } }
         artists?.let { g -> launch { follow(g) } }
-        songs?.let { s -> launch { follow(s) } }
-        countViews.values.forEach { (k, f) ->
-            launch { follow(k) }
-            launch { follow(f) }
-        }
+        songs?.let { s -> launch { follow(s, rows = true) } }
+        countViews.values.forEach { c -> c.all.forEach { v -> launch { follow(v) } } }
     }
 
     /**
@@ -479,8 +517,9 @@ class Collection(private val context: Context) {
     inner class Trouble {
         private var shown: String? = null
 
-        fun show(e: Exception) {
-            val m = e.message ?: e.toString()
+        fun show(e: Exception) = show(e.message ?: e.toString())
+
+        fun show(m: String) {
             error = m
             shown = m
         }
