@@ -591,7 +591,7 @@ impl Library {
             recs.extend(found.iter().map(|r| Rec::from_view(ns, r)));
         }
         for (ns, folder) in folder_scans(&recs) {
-            for r in self.cached(&mut c, &ns, vec![views::quoted("path^", &format!("{folder}/"))])? {
+            for r in self.cached(&mut c, &ns, views::folder_album_terms(&folder))? {
                 let rec = Rec::from_view(&ns, &r);
                 if in_folder(&rec, &folder) && !recs.iter().any(|x| x.ns == rec.ns && x.id == rec.id) {
                     recs.push(rec);
@@ -609,8 +609,7 @@ impl Library {
             return None;
         }
         let mut c = self.client().ok()?;
-        let term = views::quoted("path^", &format!("{folder}/"));
-        let found = self.cached(&mut c, ns, vec![term]).ok()?;
+        let found = self.cached(&mut c, ns, views::folder_cover_terms(folder)).ok()?;
         found
             .iter()
             .map(|r| Rec::from_view(ns, r))

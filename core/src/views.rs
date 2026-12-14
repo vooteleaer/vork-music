@@ -25,6 +25,19 @@ pub fn cover_terms(artist: &str, album: &str) -> Vec<String> {
     vec![quoted("cover.album", &crate::album_key(artist, album))]
 }
 
+/// The terms reading the pictures in `folder` (and the folders below it: the
+/// caller keeps the folder's own). Pictures only: a flat library's audio
+/// all lies under one folder, and would be read whole.
+pub fn folder_cover_terms(folder: &str) -> Vec<String> {
+    vec![quoted("path^", &format!("{folder}/")), "mime^=image/".to_string()]
+}
+
+/// As [`folder_cover_terms`], with the cue sheets too (an album read cuts a
+/// whole-album file into its parts).
+pub fn folder_album_terms(folder: &str) -> Vec<String> {
+    vec![quoted("path^", &format!("{folder}/")), format!("mime^=image/ | {}", quoted("mime", "application/x-cue"))]
+}
+
 /// A row view the app opens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Spec {
@@ -313,6 +326,16 @@ mod tests {
         let Request::ViewOpen { terms, window, .. } = view_request(&libs(), &Spec::Album { group: "a\u{1f}b\u{1f}2019".into() }, 0, 200) else { panic!() };
         assert_eq!(terms, vec!["file.kind=music".to_string(), "audio.albumkey=\"a\u{1f}b\u{1f}2019\"".to_string()]);
         assert_eq!(window, WindowSpec::Start { pos: 0, len: 0 });
+    }
+
+    /// I2: a folder scan never reads the folder's audio (a flat library would come whole).
+    #[test]
+    fn folder_scans_read_only_pictures_and_cue_sheets() {
+        assert_eq!(folder_cover_terms("/Music"), vec!["path^=\"/Music/\"".to_string(), "mime^=image/".to_string()]);
+        assert_eq!(
+            folder_album_terms("/Music"),
+            vec!["path^=\"/Music/\"".to_string(), "mime^=image/ | mime=\"application/x-cue\"".to_string()]
+        );
     }
 
     #[test]
