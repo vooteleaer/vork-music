@@ -244,6 +244,41 @@ class RowSource(
         if (changed) bump()
     }
 
+    /**
+     * About [count] rows from anywhere in the view, for a shuffle of all of
+     * it: windows of [window] rows at random places, read apart from the
+     * rows held (which stay as they are). A view of at most [count] rows
+     * comes whole.
+     */
+    suspend fun sample(count: Int, window: Int = 20, random: kotlin.random.Random = kotlin.random.Random): List<Row> {
+        if (closed) return emptyList()
+        if (view < 0) open()
+        val starts = if (total <= count) {
+            (0 until total step window).toList()
+        } else {
+            val slots = total / window
+            (0 until slots).shuffled(random).take((count + window - 1) / window).map { it * window }.sorted()
+        }
+        val out = LinkedHashMap<Pair<String, String>, Row>()
+        for (start in starts) {
+            suspend fun once(): JSONObject {
+                val v = view
+                return parse(withContext(io) { api.viewRead(v, start.toLong(), window.toLong()) })
+            }
+            val j = try {
+                once()
+            } catch (e: ViewException) {
+                if (!isGone(e) || closed) throw e
+                reopen()
+                bump()
+                once()
+            }
+            val a = j.getJSONArray("rows")
+            for (i in 0 until a.length()) Row.of(a.getJSONObject(i)).let { out[it.library to it.id] = it }
+        }
+        return out.values.take(count)
+    }
+
     /** Loads what [get] found missing. */
     suspend fun ensureWanted() {
         val w = wantedPos

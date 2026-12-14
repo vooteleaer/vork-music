@@ -122,6 +122,28 @@ class ViewsTest {
         assertTrue(api.reads.contains(400L))
     }
 
+    /** I3: "Shuffle all" draws from the whole view, a few small windows, not the pages held. */
+    @Test
+    fun sample_draws_from_the_whole_view_in_small_windows() = runBlocking {
+        val api = FakeApi(5000)
+        val s = source(api)
+        s.open()
+        s.ensure(0)
+        val readsBefore = api.reads.size
+        val rows = s.sample(200, window = 20, random = kotlin.random.Random(7))
+        assertEquals(200, rows.size)
+        assertEquals("no row twice", 200, rows.map { it.id }.toSet().size)
+        assertTrue("beyond the pages held", rows.any { it.id.removePrefix("p").toInt() >= 1000 })
+        assertTrue("a few windows, not the library", api.reads.size - readsBefore <= 12)
+        // The held window is left as it was.
+        assertEquals("p0", s.get(0)?.id)
+        assertEquals(2, s.heldPages())
+        // A small view gives what it has.
+        val small = source(FakeApi(30))
+        small.open()
+        assertEquals(30, small.sample(200, window = 20).size)
+    }
+
     @Test
     fun rows_carry_their_attributes() = runBlocking {
         val api = FakeApi(3)

@@ -192,9 +192,17 @@ fun App(playing: Playing) {
             }
         },
         shuffleSongs = { source ->
-            // The songs held (the pages read so far).
-            val tracks = (0 until source.total).mapNotNull { source.get(it) }.mapNotNull { Track.of(it) }.map(collection::look)
-            playing.play(tracks, 0, emptyList(), shuffled = true)
+            scope.launch {
+                // Some 200 songs from all over the list (small windows at random
+                // places), never the whole library; the songs held if that read fails.
+                val rows = try {
+                    source.sample(200)
+                } catch (e: ViewException) {
+                    (0 until source.total).mapNotNull { source.get(it) }
+                }
+                val tracks = rows.mapNotNull { Track.of(it) }.map(collection::look)
+                if (tracks.isNotEmpty()) playing.play(tracks, 0, emptyList(), shuffled = true)
+            }
         },
     )
 
