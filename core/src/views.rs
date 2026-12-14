@@ -2,7 +2,8 @@
 //! each screen asks the daemon for, built from the derived keys (`file.kind`,
 //! `audio.albumkey`, `sort.artist`, `sort.title`, `find`, `file.*`).
 
-use libvork::{Request, WindowSpec};
+use crate::Library;
+use libvork::{GroupOpView, GroupRow, Request, Response, ViewOp, ViewRow, WindowSpec};
 
 /// Music records only (derived keys v1); audiobooks are not Music's.
 pub const MUSIC_FILTER: &str = "file.kind=music";
@@ -89,6 +90,117 @@ pub fn group_request(libraries: &[String], spec: &GroupSpec, pos: u64, len: u64)
         keys: strings(GROUP_KEYS),
         blocks: true,
         window: WindowSpec::Start { pos, len },
+    }
+}
+
+/// A window of a row view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub view: u64,
+    pub version: u64,
+    pub total: u64,
+    pub start: u64,
+    pub rows: Vec<ViewRow>,
+}
+
+/// What a wait on a row view answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wait {
+    /// The view moved on (or timed out: same version, no ops).
+    Ops { version: u64, total: u64, ops: Vec<ViewOp> },
+    /// Too much changed: the window, read again.
+    Reset(Page),
+}
+
+/// A window of a group view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Groups {
+    pub view: u64,
+    pub version: u64,
+    pub total: u64,
+    pub start: u64,
+    pub groups: Vec<GroupRow>,
+}
+
+/// What a wait on a group view answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupWait {
+    Ops { version: u64, total: u64, ops: Vec<GroupOpView> },
+    Reset(Groups),
+}
+
+fn window(pos: u64, len: u64) -> WindowSpec {
+    WindowSpec::Start { pos, len }
+}
+
+fn page(r: Response) -> Result<Page, String> {
+    match r {
+        Response::View { view, version, total, start, rows } => Ok(Page { view, version, total, start, rows }),
+        _ => Err("unexpected answer".into()),
+    }
+}
+
+fn groups(r: Response) -> Result<Groups, String> {
+    match r {
+        Response::Groups { view, version, total, start, groups } => Ok(Groups { view, version, total, start, groups }),
+        _ => Err("unexpected answer".into()),
+    }
+}
+
+impl Library {
+    /// A call on a connection of its own (a wait blocks its connection).
+    fn call_alone(&self, req: Request) -> Result<Response, String> {
+        let mut c = self.client()?;
+        match self.rt.block_on(c.call(req)).map_err(|e| e.to_string())? {
+            Response::Error { message } => Err(message),
+            r => Ok(r),
+        }
+    }
+
+    /// Opens a row view (ADR-0041) and reads its window. Views live in the
+    /// daemon: close it with [`Library::view_close`].
+    pub fn view_open(&self, libraries: &[String], spec: &Spec, pos: u64, len: u64) -> Result<Page, String> {
+        page(self.request(view_request(libraries, spec, pos, len))?)
+    }
+
+    pub fn view_read(&self, view: u64, pos: u64, len: u64) -> Result<Page, String> {
+        page(self.request(Request::ViewRead { view, window: window(pos, len) })?)
+    }
+
+    /// Waits up to `timeout` for the view to pass `version`.
+    pub fn view_wait(&self, view: u64, version: u64, pos: u64, len: u64, timeout: std::time::Duration) -> Result<Wait, String> {
+        let req = Request::ViewWait { view, version, window: window(pos, len), timeout_ms: timeout.as_millis() as u64 };
+        match self.call_alone(req)? {
+            Response::ViewChanged { version, total, ops: Some(ops) } => Ok(Wait::Ops { version, total, ops }),
+            Response::ViewChanged { ops: None, .. } => Ok(Wait::Reset(self.view_read(view, pos, len)?)),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+
+    pub fn view_close(&self, view: u64) {
+        let _ = self.request(Request::ViewClose { view });
+    }
+
+    /// Opens a group view and reads its window.
+    pub fn group_open(&self, libraries: &[String], spec: &GroupSpec, pos: u64, len: u64) -> Result<Groups, String> {
+        groups(self.request(group_request(libraries, spec, pos, len))?)
+    }
+
+    pub fn group_read(&self, view: u64, pos: u64, len: u64) -> Result<Groups, String> {
+        groups(self.request(Request::GroupRead { view, window: window(pos, len) })?)
+    }
+
+    pub fn group_wait(&self, view: u64, version: u64, pos: u64, len: u64, timeout: std::time::Duration) -> Result<GroupWait, String> {
+        let req = Request::GroupWait { view, version, window: window(pos, len), timeout_ms: timeout.as_millis() as u64 };
+        match self.call_alone(req)? {
+            Response::GroupsChanged { version, total, ops: Some(ops) } => Ok(GroupWait::Ops { version, total, ops }),
+            Response::GroupsChanged { ops: None, .. } => Ok(GroupWait::Reset(self.group_read(view, pos, len)?)),
+            _ => Err("unexpected answer".into()),
+        }
+    }
+
+    pub fn group_close(&self, view: u64) {
+        let _ = self.request(Request::GroupClose { view });
     }
 }
 

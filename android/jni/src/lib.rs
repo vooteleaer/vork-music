@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use jni::objects::{GlobalRef, JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jlong, jstring, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
+use libvork::{AttrValue, GroupOpView, GroupRow, ViewOp, ViewRow};
+use vork_music_core::views::{GroupSpec, GroupWait, Groups, Page, Spec, Wait};
 use vork_music_core::{Album, Library, Track};
 use serde_json::{json, Value};
 
@@ -63,11 +65,207 @@ fn track_json(t: &Track) -> Value {
 
 fn album_json(a: &Album) -> Value {
     json!({
-        "key": a.key, "name": a.name, "artist": a.artist, "year": a.year,
+        "key": a.key, "group": a.group, "name": a.name, "artist": a.artist, "year": a.year,
         "cover": a.cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
         "artistCover": a.artist_cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
         "tracks": a.tracks.iter().map(track_json).collect::<Vec<_>>(),
     })
+}
+
+fn list(env: &mut JNIEnv, s: &JString) -> Vec<String> {
+    serde_json::from_str(&arg(env, s)).unwrap_or_default()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+fn attr_json(v: &AttrValue) -> Value {
+    match v {
+        AttrValue::Null => Value::Null,
+        AttrValue::Bool(b) => json!(b),
+        AttrValue::Int(i) => json!(i),
+        AttrValue::Float(f) => json!(f),
+        AttrValue::Str(s) => json!(s),
+        AttrValue::Bytes(b) => json!(base64(b)),
+        AttrValue::List(l) => Value::Array(l.iter().map(attr_json).collect()),
+    }
+}
+
+/// A row of a view: `{library, id, key (base64), attrs, blocks}`.
+fn row_json(r: &ViewRow) -> Value {
+    let attrs: serde_json::Map<String, Value> = r.record.attrs.iter().map(|(k, v)| (k.clone(), attr_json(v))).collect();
+    json!({ "library": r.library, "id": r.record.id, "key": base64(&r.key), "attrs": attrs, "blocks": r.record.blocks })
+}
+
+fn group_json(g: &GroupRow) -> Value {
+    json!({ "value": g.value, "count": g.count, "first": row_json(&g.first) })
+}
+
+fn page_json(p: &Page) -> Value {
+    json!({ "view": p.view, "version": p.version, "total": p.total, "start": p.start, "rows": p.rows.iter().map(row_json).collect::<Vec<_>>() })
+}
+
+fn groups_json(g: &Groups) -> Value {
+    json!({ "view": g.view, "version": g.version, "total": g.total, "start": g.start, "groups": g.groups.iter().map(group_json).collect::<Vec<_>>() })
+}
+
+/// A row view's spec as Kotlin gives it: `{"songs": "<search>"}` or `{"library": true}`.
+fn spec_of(v: &Value) -> Result<Spec, String> {
+    if let Some(search) = v["songs"].as_str() {
+        Ok(Spec::Songs { search: search.to_string() })
+    } else if v["library"].as_bool() == Some(true) {
+        Ok(Spec::Library)
+    } else {
+        Err("unknown view spec".into())
+    }
+}
+
+/// A group view's spec: `{"albums": q}`, `{"artists": q}` or `{"artistAlbums": "<sort.artist>"}`.
+fn group_spec_of(v: &Value) -> Result<GroupSpec, String> {
+    if let Some(search) = v["albums"].as_str() {
+        Ok(GroupSpec::Albums { search: search.to_string() })
+    } else if let Some(search) = v["artists"].as_str() {
+        Ok(GroupSpec::Artists { search: search.to_string() })
+    } else if let Some(artist) = v["artistAlbums"].as_str() {
+        Ok(GroupSpec::ArtistAlbums { artist: artist.to_string() })
+    } else {
+        Err("unknown group spec".into())
+    }
+}
+
+fn wait_json(w: Result<Wait, String>) -> Value {
+    match w {
+        Ok(Wait::Ops { version, total, ops }) => {
+            let ops: Vec<Value> = ops
+                .iter()
+                .map(|o| match o {
+                    ViewOp::Insert { pos, row } => json!({ "op": "insert", "pos": pos, "row": row.as_ref().map(row_json) }),
+                    ViewOp::Remove { pos } => json!({ "op": "remove", "pos": pos, "row": null }),
+                    ViewOp::Update { pos, row } => json!({ "op": "update", "pos": pos, "row": row.as_ref().map(row_json) }),
+                })
+                .collect();
+            json!({ "version": version, "total": total, "ops": ops })
+        }
+        Ok(Wait::Reset(p)) => json!({ "reset": page_json(&p) }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
+fn group_wait_json(w: Result<GroupWait, String>) -> Value {
+    match w {
+        Ok(GroupWait::Ops { version, total, ops }) => {
+            let ops: Vec<Value> = ops
+                .iter()
+                .map(|o| match o {
+                    GroupOpView::Upsert { pos, group } => json!({ "op": "upsert", "pos": pos, "group": group_json(group) }),
+                    GroupOpView::Remove { pos } => json!({ "op": "remove", "pos": pos, "group": null }),
+                })
+                .collect();
+            json!({ "version": version, "total": total, "ops": ops })
+        }
+        Ok(GroupWait::Reset(g)) => json!({ "reset": groups_json(&g) }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
+fn cover_json(c: &vork_music_core::Cover) -> Value {
+    json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })
+}
+
+/// Opens a row view (ADR-0041) on `libraries` (a JSON array) and reads rows
+/// `pos .. pos + len`: `{view, version, total, start, rows}`, or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_viewOpen<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, spec: JString<'l>, pos: jlong, len: jlong) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let spec: Value = serde_json::from_str(&arg(&mut env, &spec)).unwrap_or_default();
+    let r = match spec_of(&spec) {
+        Ok(s) => with(|l| l.view_open(&libraries, &s, pos.max(0) as u64, len.max(0) as u64)).map(|p| page_json(&p)),
+        Err(e) => Err(e),
+    };
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+/// Rows `pos .. pos + len` of row view `view`, as `viewOpen` answers.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_viewRead<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, pos: jlong, len: jlong) -> jstring {
+    let r = with(|l| l.view_read(view as u64, pos.max(0) as u64, len.max(0) as u64)).map(|p| page_json(&p));
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+/// Waits up to `timeout_ms` for row view `view` to pass `version`: `{version, total, ops}`, `{reset: page}` or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_viewWait<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, version: jlong, pos: jlong, len: jlong, timeout_ms: jlong) -> jstring {
+    let r = with(|l| l.view_wait(view as u64, version.max(0) as u64, pos.max(0) as u64, len.max(0) as u64, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
+    out(&mut env, wait_json(r).to_string())
+}
+
+/// Lets row view `view` go.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_viewClose<'l>(_: JNIEnv<'l>, _: JClass<'l>, view: jlong) {
+    with(|l| l.view_close(view as u64));
+}
+
+/// Opens a group view and reads groups `pos .. pos + len`: `{view, version, total, start, groups}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_groupOpen<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, spec: JString<'l>, pos: jlong, len: jlong) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let spec: Value = serde_json::from_str(&arg(&mut env, &spec)).unwrap_or_default();
+    let r = match group_spec_of(&spec) {
+        Ok(s) => with(|l| l.group_open(&libraries, &s, pos.max(0) as u64, len.max(0) as u64)).map(|g| groups_json(&g)),
+        Err(e) => Err(e),
+    };
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_groupRead<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, pos: jlong, len: jlong) -> jstring {
+    let r = with(|l| l.group_read(view as u64, pos.max(0) as u64, len.max(0) as u64)).map(|g| groups_json(&g));
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_groupWait<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, version: jlong, pos: jlong, len: jlong, timeout_ms: jlong) -> jstring {
+    let r = with(|l| l.group_wait(view as u64, version.max(0) as u64, pos.max(0) as u64, len.max(0) as u64, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
+    out(&mut env, group_wait_json(r).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_groupClose<'l>(_: JNIEnv<'l>, _: JClass<'l>, view: jlong) {
+    with(|l| l.group_close(view as u64));
+}
+
+/// The album whose tracks carry `audio.albumkey` `key` in `libraries` (a JSON
+/// array), as `albums` gives an album plus its `group`; `null` when there is none.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_album<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, key: JString<'l>) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let key = arg(&mut env, &key);
+    let r = match with(|l| l.album(&libraries, &key)) {
+        Ok(Some(a)) => album_json(&a),
+        Ok(None) => Value::Null,
+        Err(e) => json!({ "error": e }),
+    };
+    out(&mut env, r.to_string())
+}
+
+/// The best cover image in `folder` of library `ns` (`names` a JSON array, best first): `{ns, thumb, full}` or `null`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_folderCover<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, ns: JString<'l>, folder: JString<'l>, names: JString<'l>) -> jstring {
+    let (ns, folder) = (arg(&mut env, &ns), arg(&mut env, &folder));
+    let names = list(&mut env, &names);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let r = with(|l| l.folder_cover(&ns, &folder, &names)).map(|c| cover_json(&c)).unwrap_or(Value::Null);
+    out(&mut env, r.to_string())
 }
 
 /// Called once: the class whose static `connect()` gives connections.
