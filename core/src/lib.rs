@@ -414,9 +414,7 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
     }
     let mut out: Vec<Album> = albums.into_values().collect();
     for a in &mut out {
-        a.tracks.sort_by(|x, y| {
-            (x.disc.unwrap_or(1), x.track.unwrap_or(i64::MAX), x.title.to_lowercase()).cmp(&(y.disc.unwrap_or(1), y.track.unwrap_or(i64::MAX), y.title.to_lowercase()))
-        });
+        in_play_order(&mut a.tracks);
     }
     out.sort_by(|x, y| {
         (x.key.is_empty(), sort_name(&x.artist), x.year.unwrap_or(0), x.name.to_lowercase()).cmp(&(y.key.is_empty(), sort_name(&y.artist), y.year.unwrap_or(0), y.name.to_lowercase()))
@@ -427,10 +425,34 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
 /// The album of `recs` (tracks, cue sheets and images read for it) whose
 /// tracks carry `audio.albumkey` `key`; cue sheets cut a whole-album file into
 /// its parts.
+///
+/// `audio.albumkey` folds more than [`album_key`] does (diacritics, a leading
+/// article, a year in brackets), so its tracks may make several albums of
+/// [`albums_of`]: they are all this one album (as the Albums group shows it),
+/// named and pictured by the first.
 pub fn album_of_records(recs: &[Rec], key: &str) -> Option<Album> {
     // The folder's other tracks (another album's) are not this album's.
     let own: Vec<Rec> = recs.iter().filter(|r| !r.is_audio() || r.text("audio.albumkey").as_deref() == Some(key)).cloned().collect();
-    albums_of(&own).into_iter().find(|a| a.group == key)
+    let mut parts = albums_of(&own).into_iter().filter(|a| a.group == key);
+    let mut album = parts.next()?;
+    for a in parts {
+        album.year = album.year.or(a.year);
+        if album.sort_artist.is_empty() {
+            album.sort_artist = a.sort_artist;
+        }
+        album.cover = album.cover.or(a.cover);
+        album.artist_cover = album.artist_cover.or(a.artist_cover);
+        album.tracks.extend(a.tracks);
+    }
+    in_play_order(&mut album.tracks);
+    Some(album)
+}
+
+/// Sorts an album's tracks by disc, track and title.
+fn in_play_order(tracks: &mut [Track]) {
+    tracks.sort_by(|x, y| {
+        (x.disc.unwrap_or(1), x.track.unwrap_or(i64::MAX), x.title.to_lowercase()).cmp(&(y.disc.unwrap_or(1), y.track.unwrap_or(i64::MAX), y.title.to_lowercase()))
+    });
 }
 
 /// The folder of a record's path ("" at the library's root).

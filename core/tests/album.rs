@@ -55,3 +55,35 @@ fn folder_scan_keeps_only_the_folders_own_files() {
     assert!(!in_folder(&r("/A/B/Live/cover.jpg"), "/A/B"), "a subfolder is another album's");
     assert!(!in_folder(&r("/A/Bx/cover.jpg"), "/A/B"));
 }
+
+/// I1: the album screen lists every track of an album merged by `audio.albumkey`,
+/// even where vork-music's own `album_key` (trimmed, lowercased) would split it.
+#[test]
+fn album_merged_by_albumkey_lists_all_its_tracks() {
+    let track = |id: &str, path: &str, artist: &str, album: &str, n: i64| {
+        rec(
+            id,
+            &[
+                ("path", s(path)),
+                ("mime", s("audio/flac")),
+                ("file.kind", s("music")),
+                ("audio.albumkey", s("K")),
+                ("audio.albumartist", s(artist)),
+                ("audio.album", s(album)),
+                ("audio.title", s(id)),
+                ("audio.track", AttrValue::Int(n)),
+            ],
+            &[id],
+        )
+    };
+    let recs = vec![
+        track("two", "/Bjork/Debut/02.flac", "Bjork", "Debut", 2),
+        track("one", "/Björk/Debut/01.flac", "Björk", "Debut", 1),
+        track("three", "/The Beatles/Debut/03.flac", "The Beatles", "Debut", 3),
+        track("four", "/Beatles/Debut (1993)/04.flac", "Beatles", "Debut (1993)", 4),
+    ];
+    let a = album_of_records(&recs, "K").expect("the album");
+    let ids: Vec<&str> = a.tracks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["one", "two", "three", "four"], "every track carrying K, in play order");
+    assert_eq!(a.group, "K");
+}
