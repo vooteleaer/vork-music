@@ -4,17 +4,29 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,8 +51,17 @@ data class Track(
     /** A track in a whole-album file: its start and end there in ms (end null: to the file's end). */
     val clipStartMs: Long? = null,
     val clipEndMs: Long? = null,
+    /** Its album's `audio.albumkey` (the album's screen opens by it); null without one. */
+    val group: String? = null,
+    /** Its album artist's `sort.artist` (the artist's screen opens by it). */
+    val sortArtist: String? = null,
+    /** A cover when no album is at hand (the one vork-classify fetched). */
+    val cover: Cover? = null,
 ) {
     val key: String get() = "$ns|$id"
+
+    /** The record it is in (a cue track's id is `<record>#<n>`). */
+    val record: String get() = id.substringBefore('#')
 
     /** The bytes it has: the read-cap's last field. */
     val size: Long get() = cap.substringAfterLast(':').toLongOrNull() ?: -1
@@ -59,7 +80,7 @@ data class Track(
             .setDiscNumber(disc)
             .setRecordingYear(year)
             .setGenre(genre)
-            .setArtworkUri(album?.cover?.uri())
+            .setArtworkUri((album?.cover ?: cover)?.uri())
             .setIsPlayable(true)
             .setIsBrowsable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
@@ -83,6 +104,9 @@ data class Track(
     companion object {
         const val SCHEME = "vork"
 
+        /** A whole album in one file (cut by a cue sheet): no track number, 20 minutes or more, an album. */
+        const val WHOLE_ALBUM_SECONDS = 1200L
+
         fun of(j: JSONObject) = Track(
             ns = j.getString("ns"),
             id = j.getString("id"),
@@ -101,6 +125,38 @@ data class Track(
             clipStartMs = if (j.isNull("clipStart") || !j.has("clipStart")) null else j.optLong("clipStart"),
             clipEndMs = if (j.isNull("clipEnd") || !j.has("clipEnd")) null else j.optLong("clipEnd"),
         )
+
+        /**
+         * A song of a view's row (its derived keys, `file.*`): null if it has
+         * no content. A whole-album file (cue) is one song titled by its album.
+         */
+        fun of(r: Row): Track? {
+            val cap = r.blocks.firstOrNull() ?: return null
+            val album = r.text("file.album")
+            val duration = r.int("duration")?.takeIf { it > 0 }
+            val whole = album != null && r.int("file.track") == null && (duration ?: 0) >= WHOLE_ALBUM_SECONDS
+            val path = r.text("path").orEmpty()
+            val stem = path.substringAfterLast('/').substringBeforeLast('.').ifEmpty { r.id.take(8) }
+            return Track(
+                ns = r.library,
+                id = r.id,
+                title = (if (whole) album else r.text("file.title")) ?: stem,
+                artist = r.text("audio.artist") ?: r.text("file.artist").orEmpty(),
+                album = album,
+                albumArtist = r.text("file.artist"),
+                number = r.int("file.track")?.toInt()?.takeIf { it > 0 },
+                disc = r.int("file.disc")?.toInt()?.takeIf { it > 0 },
+                year = r.int("file.year")?.toInt()?.takeIf { it > 0 },
+                genre = r.text("audio.genre"),
+                duration = duration,
+                cap = cap,
+                mime = r.text("mime").orEmpty(),
+                favorite = r.attrs.optBoolean("favorite"),
+                group = r.text("audio.albumkey"),
+                sortArtist = r.text("sort.artist"),
+                cover = blockCover(r, "cover"),
+            )
+        }
     }
 }
 
@@ -116,12 +172,25 @@ data class Cover(val ns: String, val thumb: String, val full: String) {
             if (u.scheme != Track.SCHEME || u.authority != "cover") return null
             return Cover(u.getQueryParameter("ns") ?: return null, u.getQueryParameter("thumb") ?: return null, u.getQueryParameter("full") ?: return null)
         }
+
+        fun of(j: JSONObject?): Cover? = j?.let { Cover(it.getString("ns"), it.getString("thumb"), it.getString("full")) }
     }
 }
 
-/** An album: tracks with one name and album artist, from any of the libraries shown. */
+/** The picture a row's `block:<role>` names (vork-classify's fetched cover or artist photo). */
+fun blockCover(r: Row, role: String): Cover? {
+    val i = r.int("block:$role")?.toInt() ?: return null
+    if (i <= 0) return null
+    val cap = r.blocks.getOrNull(i) ?: return null
+    return Cover(r.library, cap, cap)
+}
+
+/** An album, as `Core.album` reads it: its tracks from any of the libraries shown. */
 data class Album(
     val key: String,
+    /** Its `audio.albumkey`. */
+    val group: String,
+    val sortArtist: String,
     val name: String,
     val artist: String,
     val year: Int?,
@@ -136,61 +205,160 @@ data class Album(
     companion object {
         fun of(j: JSONObject): Album {
             val t = j.optJSONArray("tracks") ?: JSONArray()
-            val c = j.optJSONObject("cover")
+            val group = j.optString("group")
+            val sortArtist = j.optString("sortArtist")
             return Album(
                 key = j.optString("key"),
+                group = group,
+                sortArtist = sortArtist,
                 name = j.optString("name"),
                 artist = j.optString("artist"),
                 year = j.int("year"),
-                cover = c?.let { Cover(it.getString("ns"), it.getString("thumb"), it.getString("full")) },
-                tracks = (0 until t.length()).map { Track.of(t.getJSONObject(it)) },
-                artistCover = j.optJSONObject("artistCover")?.let { Cover(it.getString("ns"), it.getString("thumb"), it.getString("full")) },
+                cover = Cover.of(j.optJSONObject("cover")),
+                tracks = (0 until t.length()).map { Track.of(t.getJSONObject(it)).copy(group = group.ifEmpty { null }, sortArtist = sortArtist.ifEmpty { null }) },
+                artistCover = Cover.of(j.optJSONObject("artistCover")),
             )
         }
     }
 }
 
+/** An album or artist as a group view's group shows it: from its representative row. */
+class Cell(val group: Group) {
+    val name: String get() = group.first.text("file.album") ?: ""
+    val artist: String get() = group.first.text("file.artist") ?: ""
+    val year: Int? get() = group.first.int("file.year")?.toInt()?.takeIf { it > 0 }
+    val count: Int get() = group.count
+}
+
+/** `sort.artist` as the derived keys make it (`sort_form`): for an artist without the key at hand. */
+fun sortForm(s: String): String {
+    val joined = s.lowercase().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    for (article in listOf("the ", "a ", "an ")) {
+        val rest = joined.removePrefix(article)
+        if (rest != joined && rest.isNotEmpty()) return rest
+    }
+    return joined
+}
+
 /** A library this app may use. */
 data class Lib(val name: String, val writable: Boolean)
 
+/** The time from the activity's start to the first albums shown, logged once (the 2 s goal of ADR-0041). */
+object Startup {
+    var created = 0L
+    private var logged = false
+
+    fun firstAlbums() {
+        if (logged || created == 0L) return
+        logged = true
+        Log.i("vork-music", "vork-music: first albums in ${SystemClock.elapsedRealtime() - created} ms")
+    }
+}
+
 /**
- * The collection: the libraries this app may use (each shown or not), and
- * the albums in those shown, read library by library so each shows as soon
- * as it's read.
+ * What the app shows: the libraries it may use (each shown or not), and
+ * vorkd's live views of those shown (ADR-0041): the albums, the artists, the
+ * songs, each library's counts. Only the rows on screen are read; the views
+ * tell what changes. Nothing reads a whole library.
+ *
+ * Threading: everything here is called on Main; blocking calls run on IO.
  */
 class Collection(private val context: Context) {
     var libraries by mutableStateOf<List<Lib>>(emptyList())
     val hidden = mutableStateListOf<String>().apply { addAll(prefs().getStringSet("hidden", emptySet())!!) }
-    /** Each library's albums as last read. */
-    var byLibrary by mutableStateOf<Map<String, List<Album>>>(emptyMap())
-    /** The albums of the libraries shown: one album in two libraries is one. */
-    val albums: List<Album> by derivedStateOf { merge(libraries.map { it.name }.filter { it !in hidden }.flatMap { byLibrary[it].orEmpty() }) }
-    val tracks: List<Track> by derivedStateOf { albums.flatMap { it.tracks } }
-    /** "Reading libraries…": which, how many of how many; null when done. */
+    var albums by mutableStateOf<GroupSource?>(null)
+        private set
+    var artists by mutableStateOf<GroupSource?>(null)
+        private set
+    var songs by mutableStateOf<RowSource?>(null)
+        private set
+    private var countViews by mutableStateOf<Map<String, Pair<RowSource, RowSource>>>(emptyMap())
+    /** Per library: its music files with derived keys, and all its audio files with a path. */
+    val counts: Map<String, Pair<Int, Int>> by derivedStateOf { countViews.mapValues { (_, v) -> v.first.total to v.second.total } }
+    /** The search the lists are open with, and whether Songs shows only the starred. */
+    var search by mutableStateOf("")
+        private set
+    var starredOnly by mutableStateOf(false)
+        private set
+    /** "Reading libraries…"; null when done. */
     var reading by mutableStateOf<String?>(null)
-    var progress by mutableStateOf(0f)
     var error by mutableStateOf("")
-    private var counts = JSONObject()
+    /** Bumped when the views are opened anew. */
+    var generation by mutableIntStateOf(0)
+        private set
+    /** Bumped when a star was set here (an open album reads itself again). */
+    var stars by mutableIntStateOf(0)
+        private set
+
+    /** Stars set here, shown at once until the views bring them (or a minute passes). */
+    private class Star(val on: Boolean, val until: Long)
+    private val starred = mutableStateMapOf<String, Star>()
+
+    /** Albums as last read, by group (the screen shows one at once when opened again). */
+    val albumCache = HashMap<String, Album>()
+
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val loading = Mutex()
+    private val troubles = HashMap<Any, Trouble>()
 
     private fun prefs() = context.getSharedPreferences("collection", Context.MODE_PRIVATE)
 
     val shown: List<String> get() = libraries.map { it.name }.filter { it !in hidden }
+    private val shownJson: String get() = JSONArray(shown).toString()
 
     fun toggle(name: String) {
         if (name in hidden) hidden.remove(name) else hidden.add(name)
         prefs().edit().putStringSet("hidden", hidden.toSet()).apply()
     }
 
-    fun songs(ns: String): Int = byLibrary[ns]?.sumOf { it.tracks.size } ?: 0
+    /** `t` with the star set here, if any. */
+    fun look(t: Track): Track {
+        val s = starred["${t.ns}|${t.record}"] ?: return t
+        return if (SystemClock.elapsedRealtime() < s.until) t.copy(favorite = s.on) else t
+    }
 
-    fun album(key: String): Album? = albums.find { it.key == key }
+    /** Stars a track here at once, as the core was asked to. */
+    fun starred(t: Track, on: Boolean) {
+        starred["${t.ns}|${t.record}"] = Star(on, SystemClock.elapsedRealtime() + 60_000)
+    }
 
-    fun albumOf(t: Track): Album? = albums.find { a -> a.tracks.any { it.key == t.key } }
+    fun starSaved() {
+        stars += 1
+    }
 
-    fun track(key: String): Track? = tracks.find { it.key == key }
+    /** The album of `group` in the libraries shown, read now (null: none, or an error, shown). */
+    suspend fun readAlbum(group: String): Album? {
+        val libs = shownJson
+        val answer = core { Core.album(libs, group) }
+        if (answer == "null") return null
+        val j = JSONObject(answer)
+        if (j.has("error")) {
+            error = j.optString("error")
+            return null
+        }
+        return Album.of(j).also { albumCache[group] = it }
+    }
 
-    /** Reads every library this app may use (hidden ones too, to say what's in them). */
-    suspend fun load() {
+    /** A group view of the libraries shown (an artist's albums): [release] it when its screen leaves. */
+    fun groups(spec: JSONObject): GroupSource = GroupSource(shown, spec)
+
+    /** Lets a view go, off Main. */
+    fun release(source: Any) {
+        troubles.remove(source)?.over()
+        background.launch {
+            runCatching {
+                when (source) {
+                    is RowSource -> source.release()
+                    is GroupSource -> source.release()
+                }
+            }
+        }
+    }
+
+    /** Reads the libraries and opens the views of those shown anew. */
+    suspend fun load() = loading.withLock { loadNow() }
+
+    private suspend fun loadNow() {
         val answer = core { Core.libraries() }
         if (answer.trimStart().startsWith("{")) {
             error = JSONObject(answer).optString("error")
@@ -199,71 +367,194 @@ class Collection(private val context: Context) {
         error = ""
         val a = JSONArray(answer)
         libraries = (0 until a.length()).map { a.getJSONObject(it) }.map { Lib(it.getString("name"), it.optBoolean("writable")) }
-        // The shown ones first: they're what the user waits for.
-        val names = libraries.map { it.name }.sortedBy { it in hidden }
-        val read = HashMap<String, List<Album>>(byLibrary)
-        read.keys.retainAll(names.toSet())
-        names.forEachIndexed { i, ns ->
-            reading = "Reading libraries… $ns (${i + 1} of ${names.size})"
-            progress = i.toFloat() / names.size
-            val r = core { Core.albums(ns) }
-            if (r.trimStart().startsWith("{")) {
-                error = "$ns: " + JSONObject(r).optString("error")
-            } else {
-                val list = JSONArray(r)
-                read[ns] = (0 until list.length()).map { Album.of(list.getJSONObject(it)) }
-                byLibrary = HashMap(read)
+        starred.clear()
+        albumCache.clear()
+        Pictures.clear()
+        reading = "Reading libraries…"
+        val fresh = ArrayList<Any>()
+        val oldCounts = countViews.values.toList()
+        try {
+            openLists(fresh)
+            // Every library's counts (hidden ones too, to say what's in them).
+            val counts = libraries.associate { l ->
+                l.name to (RowSource(listOf(l.name), Spec.library()).also { fresh += it } to RowSource(listOf(l.name), Spec.files()).also { fresh += it })
+            }
+            for ((k, f) in counts.values) {
+                k.open()
+                f.open()
+            }
+            countViews = counts
+            fresh.clear()
+            oldCounts.forEach { (k, f) -> release(k); release(f) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: e.toString()
+        } finally {
+            fresh.forEach { release(it) }
+            reading = null
+            generation += 1
+        }
+    }
+
+    /** Opens the lists (albums, artists, songs) of the libraries shown, with the search, and lets the old ones go. */
+    private suspend fun openLists(fresh: MutableList<Any>) {
+        val names = shown
+        val old = listOfNotNull(albums, artists, songs)
+        val al = GroupSource(names, GroupSpec.albums(search)).also { fresh += it }
+        val ar = GroupSource(names, GroupSpec.artists(search)).also { fresh += it }
+        val so = RowSource(names, Spec.songs(search, starredOnly)).also { fresh += it }
+        if (names.isNotEmpty()) {
+            al.open()
+            if (al.total > 0) Startup.firstAlbums()
+        }
+        albums = al
+        if (names.isNotEmpty()) ar.open()
+        artists = ar
+        if (names.isNotEmpty()) {
+            so.open()
+            so.ensure(0)
+        }
+        songs = so
+        fresh.removeAll(listOf(al, ar, so))
+        old.forEach { release(it) }
+    }
+
+    /** Opens the lists anew with a search (words, all must match) and Songs' starred filter. */
+    suspend fun query(search: String, starredOnly: Boolean) = loading.withLock {
+        if (search == this.search && starredOnly == this.starredOnly) return@withLock
+        this.search = search
+        this.starredOnly = starredOnly
+        val fresh = ArrayList<Any>()
+        try {
+            openLists(fresh)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: e.toString()
+        } finally {
+            fresh.forEach { release(it) }
+            generation += 1
+        }
+    }
+
+    /** Waits on [s] while it's open, applying what it says (none if it never opened). */
+    suspend fun follow(s: RowSource) = keep(s, { s.closed || s.version == 0 }) { s.waitAndApply(60_000) }
+
+    suspend fun follow(g: GroupSource) = keep(g, { g.closed || g.version == 0 }) { g.waitAndApply(60_000) }
+
+    /** Follows every view held, until cancelled (a new [generation], or the app leaves the screen). */
+    suspend fun followAll() = coroutineScope {
+        albums?.let { g -> launch { follow(g) } }
+        artists?.let { g -> launch { follow(g) } }
+        songs?.let { s -> launch { follow(s) } }
+        countViews.values.forEach { (k, f) ->
+            launch { follow(k) }
+            launch { follow(f) }
+        }
+    }
+
+    /**
+     * Runs [step] again and again until [done]; an error shows, and it tries
+     * again a little later. The error it showed goes once a step works again,
+     * or once [source] is let go.
+     */
+    private suspend fun keep(source: Any, done: () -> Boolean, step: suspend () -> Unit) {
+        val trouble = troubles.getOrPut(source) { Trouble() }
+        while (!done()) {
+            try {
+                step()
+                trouble.over()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (done()) return
+                trouble.show(e)
+                delay(5_000)
             }
         }
-        byLibrary = HashMap(read)
-        counts = JSONObject(core { Core.changeCounts(JSONArray(names).toString()) })
-        reading = null
     }
 
-    /** What to wait on (`{library: count}`): every library, with its count in `known` (the last wait's), else its read's. */
-    fun watching(known: JSONObject): String {
-        val w = JSONObject()
-        for (l in libraries) {
-            if (known.has(l.name)) w.put(l.name, known.getLong(l.name)) else if (counts.has(l.name)) w.put(l.name, counts.getLong(l.name))
-        }
-        return w.toString()
-    }
+    /** An error one loop shows, taken away when that loop works again (unless another took its place). */
+    inner class Trouble {
+        private var shown: String? = null
 
-    /** Stars a track here at once, as the core was asked to. */
-    fun starred(t: Track, on: Boolean) {
-        byLibrary = byLibrary.mapValues { (_, albums) ->
-            albums.map { a -> if (a.tracks.any { it.key == t.key }) a.copy(tracks = a.tracks.map { if (it.key == t.key) it.copy(favorite = on) else it }) else a }
-        }
-    }
-
-    companion object {
-        fun merge(all: List<Album>): List<Album> {
-            val by = LinkedHashMap<String, Album>()
-            for (a in all) {
-                val had = by[a.key]
-                by[a.key] = if (had == null) a else had.copy(
-                    cover = had.cover ?: a.cover,
-                    year = had.year ?: a.year,
-                    tracks = (had.tracks + a.tracks).sortedWith(compareBy<Track>({ it.disc ?: 1 }, { it.number ?: Int.MAX_VALUE }, { it.title.lowercase() })),
-                )
-            }
-            return by.values.sortedWith(compareBy<Album>({ it.key.isEmpty() }, { sortName(it.artist) }, { it.year ?: 0 }, { it.name.lowercase() }))
+        fun show(e: Exception) {
+            val m = e.message ?: e.toString()
+            error = m
+            shown = m
         }
 
-        fun sortName(s: String): String = s.trim().lowercase().removePrefix("the ")
+        fun over() {
+            val m = shown ?: return
+            if (error == m) error = ""
+            shown = null
+        }
     }
 }
 
-/** Artists: the album artists, each with their albums. */
-data class Artist(val name: String, val albums: List<Album>) {
-    /** Their own picture, else their newest album's cover. */
-    val cover: Cover? get() = albums.firstNotNullOfOrNull { it.artistCover } ?: albums.lastOrNull { it.cover != null }?.cover
+/** Names a folder's cover goes by, the first preferred (as the core's `COVER_NAMES`). */
+val COVER_NAMES = listOf("cover", "folder", "front", "album", "albumart")
+/** An artist's folder: their own picture first. */
+val ARTIST_NAMES = listOf("artist") + COVER_NAMES
 
-    companion object {
-        fun of(albums: List<Album>): List<Artist> = albums.filter { it.key.isNotEmpty() }
-            .groupBy { it.artist.lowercase() }
-            .map { (_, list) -> Artist(list.first().artist, list.sortedBy { it.year ?: 0 }) }
-            .sortedBy { Collection.sortName(it.name) }
+/**
+ * Album covers and artist pictures for the cells on screen, found as the
+ * Global Constraints of ADR-0041 part 4 say (a saved cover, the folder's, the
+ * fetched one), each once, kept for the app's life.
+ */
+object Pictures {
+    private val albums = HashMap<String, Cover?>()
+    private val artists = HashMap<String, Cover?>()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val lookups = Dispatchers.IO.limitedParallelism(4)
+
+    private fun folderOf(path: String): String = path.substringBeforeLast('/', "")
+
+    /** A cover as the core answers one: `{ns, thumb, full}` or `null`. */
+    private fun answer(s: String): Cover? = s.trim().takeIf { it.startsWith("{") }?.let { Cover.of(JSONObject(it)) }
+
+    private fun albumKey(r: Row) = r.text("audio.albumkey") ?: "${r.library}|${folderOf(r.text("path").orEmpty())}"
+    private fun artistKey(r: Row) = r.text("sort.artist") ?: r.text("file.artist").orEmpty()
+
+    fun albumCached(r: Row): Cover? = albums[albumKey(r)]
+    fun artistCached(r: Row): Cover? = artists[artistKey(r)]
+
+    /** Found anew from the next reload on (a cover put in since). */
+    fun clear() {
+        albums.clear()
+        artists.clear()
+    }
+
+    /** The cover of the album row [r] is in (its group's representative, or a song). */
+    suspend fun album(libraries: List<String>, r: Row): Cover? {
+        val key = albumKey(r)
+        if (albums.containsKey(key)) return albums[key]
+        val libs = JSONArray(libraries).toString()
+        val artist = r.text("file.artist").orEmpty()
+        val name = r.text("file.album").orEmpty()
+        val folder = folderOf(r.text("path").orEmpty())
+        val found = withContext(lookups) { answer(Core.albumCover(libs, r.library, artist, name, folder)) }
+        val c = found ?: blockCover(r, "cover")
+        albums[key] = c
+        return c
+    }
+
+    /** An artist's picture from their group's representative [r]: their folder's, the fetched one, else its album's cover. */
+    suspend fun artist(libraries: List<String>, r: Row): Cover? {
+        val key = artistKey(r)
+        if (artists.containsKey(key)) return artists[key]
+        val name = r.text("file.artist").orEmpty()
+        // The folder above the album's, when it is named for the artist.
+        val above = folderOf(folderOf(r.text("path").orEmpty()))
+        val own = if (above.isNotEmpty() && above.substringAfterLast('/').equals(name, ignoreCase = true)) {
+            val names = JSONArray(ARTIST_NAMES).toString()
+            withContext(lookups) { answer(Core.folderCover(r.library, above, names)) }
+        } else null
+        val c = own ?: blockCover(r, "artist") ?: album(libraries, r)
+        artists[key] = c
+        return c
     }
 }
 

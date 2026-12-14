@@ -71,15 +71,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private val playing = Playing()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Startup.created == 0L) Startup.created = android.os.SystemClock.elapsedRealtime()
         setContent {
             val dark = isSystemInDarkTheme()
             val colors = when {
@@ -110,8 +110,10 @@ enum class Tab(val label: String) { Albums("Albums"), Artists("Artists"), Songs(
 /** Where the user is: a tab, or an album or artist opened from one. */
 sealed interface Screen {
     data class Of(val tab: Tab) : Screen
-    data class AlbumOf(val key: String) : Screen
-    data class ArtistOf(val name: String) : Screen
+    /** An album by its group (`audio.albumkey`). */
+    data class AlbumOf(val group: String) : Screen
+    /** An artist by their `sort.artist`, and the name shown. */
+    data class ArtistOf(val key: String, val name: String) : Screen
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -128,22 +130,20 @@ fun App(playing: Playing) {
     var reloads by remember { mutableStateOf(0) }
     val letIn = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { reloads++ }
 
-    LaunchedEffect(reloads) { collection.load() }
-    // Changes from elsewhere (a new album, a star on another device): read
-    // again the moment vorkd says a library changed, while on screen.
+    // New songs and stars come through the views: a reload only when the libraries shown change.
+    LaunchedEffect(reloads, collection.hidden.size) { collection.load() }
+    // Changes from elsewhere (a new album, a star on another device): each
+    // view waits on vorkd and applies what it says, while on screen.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(Unit) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var known = JSONObject()
-            while (true) {
-                val answer = JSONObject(core { Core.waitChange(collection.watching(known), 60_000) })
-                known = answer.optJSONObject("known") ?: JSONObject()
-                if (answer.optBoolean("changed") && Vork.problem == null) {
-                    snapshotFlow { collection.reading }.first { it == null }
-                    collection.load()
-                }
-            }
+            snapshotFlow { collection.generation }.collectLatest { collection.followAll() }
         }
+    }
+    // A search opens the lists anew, once typing pauses.
+    LaunchedEffect(search) {
+        delay(300)
+        collection.query(search?.trim().orEmpty(), collection.starredOnly)
     }
     // Where the song is, while one plays.
     LaunchedEffect(playing.playing) {
@@ -165,18 +165,37 @@ fun App(playing: Playing) {
                 if (e.isNotEmpty()) {
                     collection.starred(t, !on)
                     collection.error = e
+                } else {
+                    collection.starSaved()
                 }
             }
         }
     }
     val actions = TrackActions(
-        play = { list, i -> playing.play(collection, list, i) },
-        shuffle = { list -> playing.play(collection, list, shuffled = true) },
-        playNext = { playing.playNext(collection, it) },
-        enqueue = { playing.addToQueue(collection, it) },
+        play = { list, i, albums -> playing.play(list, i, albums) },
+        shuffle = { list, albums -> playing.play(list, 0, albums, shuffled = true) },
+        playNext = { playing.playNext(it) },
+        enqueue = { playing.addToQueue(it) },
         star = star,
-        openAlbum = { a -> stack = stack + Screen.AlbumOf(a.key) },
-        openArtist = { name -> stack = stack + Screen.ArtistOf(name) },
+        openAlbum = { group -> stack = stack + Screen.AlbumOf(group) },
+        openArtist = { key, name -> stack = stack + Screen.ArtistOf(key, name) },
+        playSongs = { source, i ->
+            scope.launch {
+                // From that song on in list order: the rows held after it, at most 200.
+                val rows = (i until minOf(source.total, i + 200)).asSequence().map { source.get(it) }.takeWhile { it != null }.filterNotNull().toList()
+                val tracks = rows.mapNotNull { Track.of(it) }.map(collection::look)
+                val first = tracks.firstOrNull() ?: return@launch
+                val album = first.group?.let { collection.readAlbum(it) }
+                // A whole-album file plays as its cue sheet's parts.
+                val parts = album?.tracks.orEmpty().filter { it.ns == first.ns && it.record == first.id }.map(collection::look)
+                playing.play(if (parts.size > 1) parts + tracks.drop(1) else tracks, 0, listOfNotNull(album))
+            }
+        },
+        shuffleSongs = { source ->
+            // The songs held (the pages read so far).
+            val tracks = (0 until source.total).mapNotNull { source.get(it) }.mapNotNull { Track.of(it) }.map(collection::look)
+            playing.play(tracks, 0, emptyList(), shuffled = true)
+        },
     )
 
     if (nowPlaying && playing.current != null) {
@@ -211,7 +230,7 @@ fun App(playing: Playing) {
                             Text(
                                 when (screen) {
                                     is Screen.Of -> screen.tab.label
-                                    is Screen.AlbumOf -> collection.album(screen.key)?.name ?: "Album"
+                                    is Screen.AlbumOf -> collection.albumCache[screen.group]?.name ?: collection.albums?.find(screen.group)?.let { Cell(it).name } ?: "Album"
                                     is Screen.ArtistOf -> screen.name
                                 },
                             )
@@ -253,7 +272,7 @@ fun App(playing: Playing) {
         ) { pad ->
             Column(Modifier.padding(pad).fillMaxSize()) {
                 collection.reading?.let {
-                    LinearProgressIndicator(progress = { collection.progress }, modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
                 }
                 if (Vork.problem != null) {
@@ -263,19 +282,14 @@ fun App(playing: Playing) {
                 (playing.error ?: collection.error.ifEmpty { null })?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clickable { playing.error = null; collection.error = "" })
                 }
-                val q = search?.trim()?.lowercase().orEmpty()
+                val empty = emptyText(collection)
                 when (screen) {
-                    is Screen.AlbumOf -> collection.album(screen.key)?.let { AlbumScreen(it, collection, playing, actions) }
-                    is Screen.ArtistOf -> ArtistScreen(screen.name, collection, actions)
+                    is Screen.AlbumOf -> AlbumScreen(screen.group, collection, playing, actions)
+                    is Screen.ArtistOf -> ArtistScreen(screen.key, collection, actions)
                     is Screen.Of -> when (screen.tab) {
-                        Tab.Albums -> AlbumGrid(collection.albums.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.artist.lowercase().contains(q) }, actions.openAlbum, empty = emptyText(collection))
-                        Tab.Artists -> ArtistList(Artist.of(collection.albums).filter { q.isEmpty() || it.name.lowercase().contains(q) }, actions.openArtist)
-                        Tab.Songs -> SongList(
-                            collection.tracks.filter { t -> q.isEmpty() || listOfNotNull(t.title, t.artist, t.album).any { it.lowercase().contains(q) } }.sortedBy { it.title.lowercase() },
-                            collection,
-                            playing,
-                            actions,
-                        )
+                        Tab.Albums -> AlbumGrid(collection.albums, collection, actions.openAlbum, empty = empty)
+                        Tab.Artists -> ArtistList(collection.artists, collection, actions.openArtist, empty = empty)
+                        Tab.Songs -> SongList(collection.songs, collection, playing, actions, empty = empty)
                     }
                 }
             }
@@ -283,10 +297,17 @@ fun App(playing: Playing) {
     }
 }
 
-private fun emptyText(c: Collection): String = when {
-    c.reading != null -> ""
-    c.libraries.isEmpty() -> "Music may use no libraries yet. Choose them in the menu (Choose libraries…)."
-    else -> "No music in the libraries shown. Put songs into one (from a computer: copy them into its folder), and they show here."
+private fun emptyText(c: Collection): String {
+    val shown = c.shown.mapNotNull { c.counts[it] }
+    return when {
+        c.reading != null -> ""
+        c.libraries.isEmpty() -> "Music may use no libraries yet. Choose them in the menu (Choose libraries…)."
+        c.search.isNotEmpty() || c.starredOnly -> "Nothing found."
+        // Review Focus 1: songs without the derived keys (an older vork-extractd, or its first pass not there yet).
+        shown.isNotEmpty() && shown.all { it.first == 0 } && shown.any { it.second > 0 } ->
+            "The songs in the libraries shown are not yet sorted (their owner's vork-extractd is older, or still at work): they show here once it has sorted them."
+        else -> "No music in the libraries shown. Put songs into one (from a computer: copy them into its folder), and they show here."
+    }
 }
 
 /** vØrk storage can't be used yet: why, and what to do. */
@@ -325,16 +346,22 @@ fun Drawer(collection: Collection, letIn: () -> Unit) {
             OutlinedButton(onClick = { Vork.open(context)?.let { context.startActivity(it) } }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { Text("Announces") }
             Text("Libraries", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp))
         }
-        // Libraries without music aren't listed (unless hidden, or not read yet).
-        val listed = collection.libraries.filter { collection.songs(it.name) > 0 || it.name in collection.hidden || it.name !in collection.byLibrary }
+        // Libraries without music aren't listed (unless hidden, or not counted yet).
+        val listed = collection.libraries.filter { l -> collection.counts[l.name]?.let { (k, f) -> k > 0 || f > 0 } ?: true || l.name in collection.hidden }
         items(listed, key = { it.name }) { l ->
             Row(Modifier.fillMaxWidth().clickable { collection.toggle(l.name) }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = l.name !in collection.hidden, onCheckedChange = { collection.toggle(l.name) })
                 Column {
                     Text(l.name)
                     val access = if (l.writable) "read and write" else "read only"
-                    val n = collection.songs(l.name)
-                    Text(if (l.name in collection.byLibrary) "$access · $n song(s)" else access, style = MaterialTheme.typography.bodySmall)
+                    val counts = collection.counts[l.name]
+                    val text = when {
+                        counts == null -> access
+                        counts.first > 0 -> "$access · ${counts.first} song(s)"
+                        counts.second > 0 -> "$access · ${counts.second} song(s), not yet sorted (its owner's vork-extractd is older)"
+                        else -> "$access · no songs"
+                    }
+                    Text(text, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -348,11 +375,17 @@ fun Drawer(collection: Collection, letIn: () -> Unit) {
 
 /** What can be done with songs, wherever they're listed. */
 class TrackActions(
-    val play: (List<Track>, Int) -> Unit,
-    val shuffle: (List<Track>) -> Unit,
+    /** Plays the songs from one; the albums given are those songs' own (their covers). */
+    val play: (List<Track>, Int, List<Album>) -> Unit,
+    val shuffle: (List<Track>, List<Album>) -> Unit,
     val playNext: (Track) -> Unit,
     val enqueue: (Track) -> Unit,
     val star: (Track) -> Unit,
-    val openAlbum: (Album) -> Unit,
-    val openArtist: (String) -> Unit,
+    /** Opens an album by its group (`audio.albumkey`). */
+    val openAlbum: (String) -> Unit,
+    /** Opens an artist by their `sort.artist`, with the name shown. */
+    val openArtist: (String, String) -> Unit,
+    /** Plays Songs from a row on. */
+    val playSongs: (RowSource, Int) -> Unit,
+    val shuffleSongs: (RowSource) -> Unit,
 )

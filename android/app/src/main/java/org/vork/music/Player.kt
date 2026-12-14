@@ -95,12 +95,23 @@ class Playing {
         length = c.duration.takeIf { it > 0 } ?: 0
     }
 
-    /** Plays `tracks` from `start` (shuffled from a random one when `shuffled`). */
-    fun play(collection: Collection, tracks: List<Track>, start: Int = 0, shuffled: Boolean = false) {
+    /** The songs queued from here, by media id (what the whole player stars and opens). */
+    private val queued = HashMap<String, Track>()
+
+    fun trackOf(mediaId: String): Track? = queued[mediaId]
+
+    private fun item(t: Track, albums: List<Album>): MediaItem {
+        queued[t.key] = t
+        // An album given is its own only for its tracks.
+        return t.mediaItem(albums.firstOrNull { a -> t.group != null && t.group == a.group })
+    }
+
+    /** Plays `tracks` from `start` (shuffled from a random one when `shuffled`); `albums` are the albums of tracks among them (their covers). */
+    fun play(tracks: List<Track>, start: Int = 0, albums: List<Album> = emptyList(), shuffled: Boolean = false) {
         val c = controller ?: return
         if (tracks.isEmpty()) return
         error = null
-        val items = tracks.map { it.mediaItem(collection.albumOf(it)) }
+        val items = tracks.map { item(it, albums) }
         c.shuffleModeEnabled = shuffled
         c.setMediaItems(items, if (shuffled) tracks.indices.random() else start, 0)
         c.prepare()
@@ -108,16 +119,16 @@ class Playing {
     }
 
     /** Next after the current one (or first, when nothing plays). */
-    fun playNext(collection: Collection, t: Track) {
+    fun playNext(t: Track) {
         val c = controller ?: return
-        if (c.mediaItemCount == 0) return play(collection, listOf(t))
-        c.addMediaItem(c.nextMediaItemIndex.takeIf { it >= 0 } ?: c.mediaItemCount, t.mediaItem(collection.albumOf(t)))
+        if (c.mediaItemCount == 0) return play(listOf(t))
+        c.addMediaItem(c.nextMediaItemIndex.takeIf { it >= 0 } ?: c.mediaItemCount, item(t, emptyList()))
     }
 
-    fun addToQueue(collection: Collection, t: Track) {
+    fun addToQueue(t: Track) {
         val c = controller ?: return
-        if (c.mediaItemCount == 0) return play(collection, listOf(t))
-        c.addMediaItem(t.mediaItem(collection.albumOf(t)))
+        if (c.mediaItemCount == 0) return play(listOf(t))
+        c.addMediaItem(item(t, emptyList()))
     }
 
     fun toggle() {

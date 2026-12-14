@@ -254,6 +254,8 @@ class ViewsTest {
     @Test
     fun specs_are_the_json_the_core_takes() {
         assertEquals("""{"songs":"love"}""", Spec.songs("love").toString())
+        Spec.songs("", starred = true).let { assertEquals("", it.getString("songs")); assertTrue(it.getBoolean("starred")) }
+        assertEquals("""{"files":true}""", Spec.files().toString())
         assertEquals("""{"library":true}""", Spec.library().toString())
         assertEquals("""{"albums":"x"}""", GroupSpec.albums("x").toString())
         assertEquals("""{"artists":""}""", GroupSpec.artists("").toString())
@@ -289,6 +291,77 @@ class ViewsTest {
         // z inserted at 0 after b was replaced at 1 ("b" at 1 matched); a, z shift: [z, a, b(4)]; c removed.
         assertEquals(listOf("z", "a", "b"), s.groups.map { it.value })
         assertEquals(4, s.groups[2].count)
+    }
+
+    @Test
+    fun groups_up_to_the_limit_are_read_whole() = runBlocking {
+        val api = FakeApi(0)
+        api.groups.addAll((0 until 2000).map { "g$it" })
+        val s = groupSource(api)
+        s.open()
+        assertEquals(2000, s.total)
+        assertEquals("g1999", s.get(1999)?.value)
+        assertEquals(2000, s.groups.size)
+    }
+
+    /** Over 2000 groups (a friend's huge library): only the pages around the screen are read, as rows are. */
+    @Test
+    fun many_groups_are_windowed() = runBlocking {
+        val api = FakeApi(0)
+        api.groups.addAll((0 until 10_000).map { "g$it" })
+        val s = groupSource(api)
+        s.open()
+        assertEquals(10_000, s.total)
+        assertEquals("g0", s.get(0)?.value)
+        assertNull(s.get(5000))
+        assertTrue(api.groupReads.toString(), api.groupReads.isEmpty())
+        s.ensure(5000)
+        assertEquals("g5000", s.get(5000)?.value)
+        // The page of 5000 and its neighbours (pages of 500), nothing else.
+        assertTrue(api.groupReads.toString(), api.groupReads.all { it in listOf(4500L, 5000L, 5500L) })
+        assertTrue(s.heldPages() <= 4)
+        // An upsert at a held position that is the same group replaces it; a remove above shifts the window.
+        val ops = JSONArray()
+            .put(JSONObject().put("op", "upsert").put("pos", 5000).put("group", groupJson("g5000", 9)))
+            .put(JSONObject().put("op", "remove").put("pos", 100))
+        api.groups.removeAt(100)
+        api.groupVersion = 2
+        api.groupWaits.add(JSONObject().put("version", 2).put("total", api.groups.size).put("ops", ops).toString())
+        s.waitAndApply(10)
+        assertEquals(9_999, s.total)
+        assertEquals("g5000", s.get(4999)?.value)
+        assertEquals(9, s.get(4999)?.count)
+        assertEquals("g5001", s.get(5000)?.value)
+    }
+
+    /** An upsert where no group is held can't be told from an insert: the window is read again. */
+    @Test
+    fun unknown_upsert_above_the_window_reads_it_again() = runBlocking {
+        val api = FakeApi(0)
+        api.groups.addAll((0 until 10_000).map { "g$it" })
+        val s = groupSource(api)
+        s.open()
+        s.ensure(5000)
+        // Page 0 (the first read) and pages 9-11 are held; 1000 is in neither.
+        api.groups.add(1000, "new")
+        api.groupVersion = 2
+        val reads = api.groupReads.size
+        val ops = JSONArray().put(JSONObject().put("op", "upsert").put("pos", 1000).put("group", groupJson("new", 1)))
+        api.groupWaits.add(JSONObject().put("version", 2).put("total", api.groups.size).put("ops", ops).toString())
+        s.waitAndApply(10)
+        assertEquals(10_001, s.total)
+        assertTrue(api.groupReads.size > reads)
+        for (pos in 4600 until 5400) assertEquals("position $pos", api.groups[pos], s.get(pos)?.value)
+    }
+
+    @Test
+    fun find_names_a_held_group() = runBlocking {
+        val api = FakeApi(0)
+        api.groups.addAll(listOf("a", "b"))
+        val s = groupSource(api)
+        s.open()
+        assertEquals("b", s.find("b")?.value)
+        assertNull(s.find("z"))
     }
 
     @Test

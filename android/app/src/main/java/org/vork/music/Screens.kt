@@ -20,7 +20,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,7 +54,10 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,7 +72,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.MediaItem
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.media3.common.Player
 
 /** An album's cover, read when shown; a record sleeve's mark until then (or without one). */
@@ -89,109 +98,240 @@ fun CoverImage(cover: Cover?, size: Dp, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * Reads what the list shows: the first and last positions on screen, when
+ * their page isn't held (a windowed view; a whole one has them all).
+ */
 @Composable
-fun AlbumGrid(albums: List<Album>, open: (Album) -> Unit, empty: String = "", header: (@Composable () -> Unit)? = null) {
-    if (albums.isEmpty() && header == null) {
-        if (empty.isNotEmpty()) Text(empty, modifier = Modifier.padding(24.dp))
-        return
-    }
-    LazyVerticalGrid(GridCells.Adaptive(150.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        header?.let { h -> item(span = { GridItemSpan(maxLineSpan) }) { h() } }
-        items(albums, key = { it.key }) { a ->
-            Column(Modifier.clickable { open(a) }) {
-                CoverImage(a.cover, 180.dp, Modifier.fillMaxWidth().aspectRatio(1f))
-                Text(a.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
-                Text(listOfNotNull(a.artist.ifEmpty { null }, a.year?.toString()).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+fun LoadVisible(source: Any, visible: () -> List<Int>, collection: Collection) {
+    LaunchedEffect(source) {
+        snapshotFlow {
+            val v = when (source) {
+                is RowSource -> source.version
+                is GroupSource -> source.version
+                else -> 0
             }
-        }
-    }
-}
-
-@Composable
-fun ArtistList(artists: List<Artist>, open: (String) -> Unit) {
-    LazyColumn {
-        items(artists, key = { it.name.lowercase() }) { a ->
-            Row(Modifier.fillMaxWidth().clickable { open(a.name) }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                CoverImage(a.cover, 56.dp, Modifier.size(56.dp))
-                Column(Modifier.padding(start = 16.dp)) {
-                    Text(a.name, style = MaterialTheme.typography.titleMedium)
-                    val songs = a.albums.sumOf { it.tracks.size }
-                    Text("${a.albums.size} album(s) · $songs song(s)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            v to visible()
+        }.collect { (version, shown) ->
+            if (version == 0) return@collect
+            for (i in listOfNotNull(shown.minOrNull(), shown.maxOrNull()).distinct()) {
+                try {
+                    when (source) {
+                        is RowSource -> if (i < source.total && source.get(i) == null) source.ensure(i)
+                        is GroupSource -> if (i < source.total && source.get(i) == null) source.ensure(i)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    collection.error = e.message ?: e.toString()
                 }
             }
         }
     }
 }
 
+/** A grid of albums: the groups of an album group view (each an album's tracks in the libraries shown). */
 @Composable
-fun ArtistScreen(name: String, collection: Collection, actions: TrackActions) {
-    val artist = Artist.of(collection.albums).find { it.name.equals(name, true) } ?: return
-    val tracks = artist.albums.flatMap { it.tracks }
-    AlbumGrid(artist.albums, actions.openAlbum, header = {
+fun AlbumGrid(source: GroupSource?, collection: Collection, open: (String) -> Unit, empty: String = "", header: (@Composable () -> Unit)? = null) {
+    val total = source?.total ?: 0
+    if (total == 0 && header == null) {
+        if (empty.isNotEmpty()) Text(empty, modifier = Modifier.padding(24.dp))
+        return
+    }
+    val grid = rememberLazyGridState()
+    val offset = if (header != null) 1 else 0
+    if (source != null) LoadVisible(source, { grid.layoutInfo.visibleItemsInfo.map { it.index - offset }.filter { it >= 0 } }, collection)
+    LazyVerticalGrid(GridCells.Adaptive(150.dp), state = grid, contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        header?.let { h -> item(span = { GridItemSpan(maxLineSpan) }) { h() } }
+        if (source != null) items(total) { i ->
+            source.version
+            val g = source.get(i)
+            if (g == null) {
+                Box(Modifier.fillMaxWidth().aspectRatio(0.8f))
+            } else {
+                AlbumCellView(g, collection.shown, open)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumCellView(g: Group, libraries: List<String>, open: (String) -> Unit) {
+    val cell = Cell(g)
+    var cover by remember(g.value, g.first.id) { mutableStateOf(Pictures.albumCached(g.first)) }
+    LaunchedEffect(g.value, g.first.id) {
+        if (cover == null) cover = Pictures.album(libraries, g.first)
+    }
+    Column(Modifier.clickable { open(g.value) }) {
+        CoverImage(cover, 180.dp, Modifier.fillMaxWidth().aspectRatio(1f))
+        Text(cell.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+        Text(listOfNotNull(cell.artist.ifEmpty { null }, cell.year?.toString(), "${cell.count} song(s)").joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The artists: the groups of an artist group view. */
+@Composable
+fun ArtistList(source: GroupSource?, collection: Collection, open: (String, String) -> Unit, empty: String = "") {
+    val total = source?.total ?: 0
+    if (source == null || total == 0) {
+        if (empty.isNotEmpty()) Text(empty, modifier = Modifier.padding(24.dp))
+        return
+    }
+    val list = rememberLazyListState()
+    LoadVisible(source, { list.layoutInfo.visibleItemsInfo.map { it.index } }, collection)
+    LazyColumn(state = list) {
+        items(total) { i ->
+            source.version
+            val g = source.get(i)
+            if (g == null) {
+                Box(Modifier.fillMaxWidth().height(72.dp))
+                return@items
+            }
+            val name = g.first.text("file.artist") ?: g.value
+            var picture by remember(g.value, g.first.id) { mutableStateOf(Pictures.artistCached(g.first)) }
+            LaunchedEffect(g.value, g.first.id) {
+                if (picture == null) picture = Pictures.artist(collection.shown, g.first)
+            }
+            Row(Modifier.fillMaxWidth().clickable { open(g.value, name) }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                CoverImage(picture, 56.dp, Modifier.size(56.dp))
+                Column(Modifier.padding(start = 16.dp)) {
+                    Text(name, style = MaterialTheme.typography.titleMedium)
+                    Text("${g.count} song(s)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+/** An artist's albums: a group view of their own, let go when the screen leaves. */
+@Composable
+fun ArtistScreen(key: String, collection: Collection, actions: TrackActions) {
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val source = remember(key, collection.generation) { collection.groups(GroupSpec.artistAlbums(key)) }
+    DisposableEffect(source) { onDispose { collection.release(source) } }
+    LaunchedEffect(source) {
+        try {
+            source.open()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            collection.error = e.message ?: e.toString()
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { collection.follow(source) }
+    }
+    // Their albums, read when played.
+    val play: (Boolean) -> Unit = { shuffled ->
+        scope.launch {
+            val albums = (0 until source.total).mapNotNull { source.get(it)?.value }.mapNotNull { collection.readAlbum(it) }
+            val tracks = albums.flatMap { it.tracks }.map(collection::look)
+            if (shuffled) actions.shuffle(tracks, albums) else actions.play(tracks, 0, albums)
+        }
+    }
+    AlbumGrid(source, collection, actions.openAlbum, header = {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { actions.play(tracks, 0) }) { Icon(Icons.Filled.PlayArrow, null); Text("Play") }
-            OutlinedButton(onClick = { actions.shuffle(tracks) }) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle") }
+            Button(onClick = { play(false) }) { Icon(Icons.Filled.PlayArrow, null); Text("Play") }
+            OutlinedButton(onClick = { play(true) }) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle") }
         }
     })
 }
 
+/**
+ * An album: read with `Core.album` (its tracks in the libraries shown, cue
+ * sheets cut), and again when its group in the album view changes (a song
+ * or a star from elsewhere) or a star is set here.
+ */
 @Composable
-fun AlbumScreen(album: Album, collection: Collection, playing: Playing, actions: TrackActions) {
-    val discs = album.tracks.mapNotNull { it.disc }.toSet().size > 1
+fun AlbumScreen(group: String, collection: Collection, playing: Playing, actions: TrackActions) {
+    val g = collection.albums?.let { it.version; it.find(group) }
+    val stamp = g?.let { "${it.count}|${it.first.library}|${it.first.id}|${it.first.attrs}" }
+    var album by remember(group) { mutableStateOf(collection.albumCache[group]) }
+    var read by remember(group) { mutableStateOf(album != null) }
+    LaunchedEffect(group, stamp, collection.generation, collection.stars) {
+        collection.readAlbum(group)?.let { album = it }
+        read = true
+    }
+    val a = album
+    if (a == null) {
+        if (read) Text("This album isn't in the libraries shown.", modifier = Modifier.padding(24.dp))
+        else LinearProgressIndicator(Modifier.fillMaxWidth())
+        return
+    }
+    val tracks = a.tracks.map(collection::look)
+    val discs = tracks.mapNotNull { it.disc }.toSet().size > 1
+    val cover = a.cover ?: g?.let { Pictures.albumCached(it.first) }
     LazyColumn {
         item {
             Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                CoverImage(album.cover, 280.dp, Modifier.widthIn(max = 280.dp).fillMaxWidth().aspectRatio(1f))
-                Text(album.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
-                if (album.artist.isNotEmpty()) {
-                    Text(album.artist, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { actions.openArtist(album.artist) })
+                CoverImage(cover, 280.dp, Modifier.widthIn(max = 280.dp).fillMaxWidth().aspectRatio(1f))
+                Text(a.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
+                if (a.artist.isNotEmpty()) {
+                    Text(a.artist, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable { actions.openArtist(a.sortArtist.ifEmpty { sortForm(a.artist) }, a.artist) })
                 }
-                val facts = listOfNotNull(album.year?.toString(), "${album.tracks.size} song(s)", album.duration.takeIf { it > 0 }?.let { duration(it) }, album.libraries.joinToString(", "))
+                val facts = listOfNotNull(a.year?.toString(), "${tracks.size} song(s)", a.duration.takeIf { it > 0 }?.let { duration(it) }, a.libraries.joinToString(", "))
                 Text(facts.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
-                    Button(onClick = { actions.play(album.tracks, 0) }) { Icon(Icons.Filled.PlayArrow, null); Text("Play") }
-                    OutlinedButton(onClick = { actions.shuffle(album.tracks) }) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle") }
+                    Button(onClick = { actions.play(tracks, 0, listOf(a)) }) { Icon(Icons.Filled.PlayArrow, null); Text("Play") }
+                    OutlinedButton(onClick = { actions.shuffle(tracks, listOf(a)) }) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle") }
                 }
             }
         }
-        itemsIndexed(album.tracks, key = { _, t -> t.key }) { i, t ->
-            if (discs && (i == 0 || album.tracks[i - 1].disc != t.disc)) {
+        itemsIndexed(tracks, key = { _, t -> t.key }) { i, t ->
+            if (discs && (i == 0 || tracks[i - 1].disc != t.disc)) {
                 Text("Disc ${t.disc ?: 1}", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp))
             }
             TrackRow(
                 t,
                 lead = { Text(t.number?.toString() ?: "", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(32.dp)) },
-                sub = t.artist.takeIf { it.isNotEmpty() && !it.equals(album.artist, true) },
+                sub = t.artist.takeIf { it.isNotEmpty() && !it.equals(a.artist, true) },
                 current = playing.current?.mediaId == t.key,
-                collection = collection,
                 actions = actions,
                 showAlbum = false,
-                onClick = { actions.play(album.tracks, i) },
+                onClick = { actions.play(tracks, i, listOf(a)) },
             )
         }
     }
 }
 
+/** Every song of the libraries shown, by title: a row view, only the rows on screen read. */
 @Composable
-fun SongList(tracks: List<Track>, collection: Collection, playing: Playing, actions: TrackActions) {
-    var favourites by remember { mutableStateOf(false) }
-    val shown = if (favourites) tracks.filter { it.favorite } else tracks
-    LazyColumn {
+fun SongList(source: RowSource?, collection: Collection, playing: Playing, actions: TrackActions, empty: String = "") {
+    val scope = rememberCoroutineScope()
+    val list = rememberLazyListState()
+    val total = source?.total ?: 0
+    if (source != null) LoadVisible(source, { list.layoutInfo.visibleItemsInfo.map { it.index - 1 }.filter { it >= 0 } }, collection)
+    LazyColumn(state = list) {
         item {
             Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = { actions.shuffle(shown) }, enabled = shown.isNotEmpty()) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle all") }
-                FilterChip(selected = favourites, onClick = { favourites = !favourites }, label = { Text("Starred") }, leadingIcon = { Icon(Icons.Filled.Star, null, Modifier.size(18.dp)) })
+                Button(onClick = { source?.let { actions.shuffleSongs(it) } }, enabled = total > 0) { Icon(Icons.Filled.Shuffle, null); Text("Shuffle all") }
+                FilterChip(
+                    selected = collection.starredOnly,
+                    onClick = { scope.launch { collection.query(collection.search, !collection.starredOnly) } },
+                    label = { Text("Starred") },
+                    leadingIcon = { Icon(Icons.Filled.Star, null, Modifier.size(18.dp)) },
+                )
             }
+            if (total == 0 && empty.isNotEmpty()) Text(empty, modifier = Modifier.padding(24.dp))
         }
-        itemsIndexed(shown, key = { _, t -> t.key }) { i, t ->
+        if (source != null) items(total) { i ->
+            source.version
+            val r = source.get(i)
+            val t = r?.let { Track.of(it) }?.let(collection::look)
+            if (r == null || t == null) {
+                Box(Modifier.fillMaxWidth().height(60.dp))
+                return@items
+            }
+            var cover by remember(r.library, r.id) { mutableStateOf(Pictures.albumCached(r)) }
+            LaunchedEffect(r.library, r.id) {
+                if (cover == null) cover = Pictures.album(collection.shown, r)
+            }
             TrackRow(
                 t,
-                lead = { CoverImage(collection.albumOf(t)?.cover, 48.dp, Modifier.size(48.dp)) },
+                lead = { CoverImage(cover, 48.dp, Modifier.size(48.dp)) },
                 sub = listOfNotNull(t.artist.ifEmpty { null }, t.album).joinToString(" · "),
                 current = playing.current?.mediaId == t.key,
-                collection = collection,
                 actions = actions,
-                onClick = { actions.play(shown, i) },
+                onClick = { actions.playSongs(source, i) },
             )
         }
     }
@@ -203,7 +343,6 @@ fun TrackRow(
     lead: @Composable () -> Unit,
     sub: String?,
     current: Boolean,
-    collection: Collection,
     actions: TrackActions,
     showAlbum: Boolean = true,
     onClick: () -> Unit,
@@ -231,11 +370,13 @@ fun TrackRow(
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Play next") }, onClick = { menu = false; actions.playNext(t) })
                 DropdownMenuItem(text = { Text("Add to queue") }, onClick = { menu = false; actions.enqueue(t) })
-                if (showAlbum) collection.albumOf(t)?.takeIf { it.key.isNotEmpty() }?.let { a ->
-                    DropdownMenuItem(text = { Text("Go to album") }, onClick = { menu = false; actions.openAlbum(a) })
+                val group = t.group
+                if (showAlbum && group != null) {
+                    DropdownMenuItem(text = { Text("Go to album") }, onClick = { menu = false; actions.openAlbum(group) })
                 }
-                collection.albumOf(t)?.artist?.takeIf { it.isNotEmpty() }?.let { name ->
-                    DropdownMenuItem(text = { Text("Go to artist") }, onClick = { menu = false; actions.openArtist(name) })
+                val artist = t.albumArtist ?: t.artist.ifEmpty { null }
+                if (artist != null) {
+                    DropdownMenuItem(text = { Text("Go to artist") }, onClick = { menu = false; actions.openArtist(t.sortArtist ?: sortForm(artist), artist) })
                 }
             }
         }
@@ -284,7 +425,7 @@ private fun PlayPause(playing: Playing, modifier: Modifier, big: Boolean = false
 fun NowPlaying(playing: Playing, collection: Collection, actions: TrackActions, close: () -> Unit) {
     val item = playing.current ?: return
     val m = item.mediaMetadata
-    val track = collection.track(item.mediaId)
+    val track = playing.trackOf(item.mediaId)?.let(collection::look)
     var dragging by remember { mutableStateOf<Float?>(null) }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -293,7 +434,7 @@ fun NowPlaying(playing: Playing, collection: Collection, actions: TrackActions, 
                     IconButton(onClick = close) { Icon(Icons.Filled.KeyboardArrowDown, "Close") }
                     Spacer(Modifier.weight(1f))
                     Text(m.albumTitle?.toString() ?: "", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.clickable {
-                        collection.albumOf(track ?: return@clickable)?.takeIf { it.key.isNotEmpty() }?.let { close(); actions.openAlbum(it) }
+                        track?.group?.let { close(); actions.openAlbum(it) }
                     })
                     Spacer(Modifier.weight(1f))
                     Spacer(Modifier.size(48.dp))

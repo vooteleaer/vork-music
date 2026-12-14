@@ -48,8 +48,10 @@ class Row(val library: String, val id: String, val key: String, val attrs: JSONO
 
 /** The row views the app opens (ADR-0041), as `viewOpen` takes them. */
 object Spec {
-    /** Every song by title, narrowed by [search] (words, all must match). */
-    fun songs(search: String): JSONObject = JSONObject().put("songs", search)
+    /** Every song by title, narrowed by [search] (words, all must match), and to the starred ones. */
+    fun songs(search: String, starred: Boolean = false): JSONObject = JSONObject().put("songs", search).apply { if (starred) put("starred", true) }
+    /** Every audio file with a path, derived keys or not: for a count only (Review Focus 1). */
+    fun files(): JSONObject = JSONObject().put("files", true)
     /** For a count only: opened with a window of length 0. */
     fun library(): JSONObject = JSONObject().put("library", true)
 }
@@ -152,8 +154,8 @@ class RowSource(
     fun indexOf(library: String, id: String, near: Int): Int? =
         rows.entries.filter { it.value.library == library && it.value.id == id }.minByOrNull { kotlin.math.abs(it.key - near) }?.key
 
-    /** A count only (`{"library":true}`): no rows, its waits ask for none. */
-    private val countOnly = spec.optBoolean("library")
+    /** A count only (`{"library":true}`, `{"files":true}`): no rows, its waits ask for none. */
+    private val countOnly = spec.optBoolean("library") || spec.optBoolean("files")
 
     /** How many pages hold rows now. */
     fun heldPages(): Int = rows.keys.map { it / pageSize }.toSet().size
@@ -336,57 +338,110 @@ data class Group(val value: String, val count: Int, val first: Row) {
 }
 
 /**
- * A whole group view, held: groups are few (days, albums, people), and the
- * daemon tells what changes. Threading as [RowSource]: suspend functions from
- * Main, the blocking calls on [io].
+ * A group view of vorkd. Up to [wholeLimit] groups it is held whole (albums,
+ * artists: usually some hundreds); above that, as [RowSource] holds rows,
+ * only the pages around where the screen is ([ensure]), [keepPages] of them
+ * at most. The daemon tells what changes. Threading as [RowSource]: suspend
+ * functions from Main, the blocking calls on [io].
  */
 class GroupSource(
     val libraries: List<String>,
     val spec: JSONObject,
     private val api: ViewApi = CoreViewApi,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    val pageSize: Int = 500,
+    val wholeLimit: Int = 2000,
+    val keepPages: Int = 8,
 ) {
+    /** The groups held, in order: all of them when the view is held whole. */
     var groups: List<Group> by androidx.compose.runtime.mutableStateOf(emptyList())
+        private set
+
+    /** How many groups the view has. */
+    var total by mutableIntStateOf(0)
         private set
 
     var version by mutableIntStateOf(0)
         private set
 
+    /** Whether every group is held (at most [wholeLimit] when opened). */
+    var whole = true
+        private set
+
     private var view = -1L
     private var viewVersion = 0L
+    private val held = TreeMap<Int, Group>()
+    private val recent = LinkedHashSet<Int>()
+    private var lastPage = 0
     private val libs get() = JSONArray(libraries).toString()
 
     /** Let go ([release]): it never opens again, and its waits end. */
     var closed = false
         private set
 
-    private fun take(j: JSONObject, into: MutableList<Group>) {
-        val a = j.getJSONArray("groups")
-        for (i in 0 until a.length()) into.add(Group.of(a.getJSONObject(i)))
+    /** A position [get] found missing, for the loader to [ensure]. */
+    @Volatile
+    var wantedPos: Int = -1
+        private set
+
+    private fun publish() {
+        groups = held.values.toList()
+        version += 1
     }
 
-    /** Opens the view and reads all its groups, all of one version. */
-    private suspend fun openAndRead() {
+    /** The group at [pos] if held; else null, and its page is wanted. */
+    fun get(pos: Int): Group? {
+        val g = held[pos]
+        if (g == null && pos in 0 until total) wantedPos = pos
+        return g
+    }
+
+    /** The held group of [value], if any. */
+    fun find(value: String): Group? = held.values.firstOrNull { it.value == value }
+
+    /** How many pages hold groups now. */
+    fun heldPages(): Int = held.keys.map { it / pageSize }.toSet().size
+
+    private fun store(j: JSONObject) {
+        val start = j.getInt("start")
+        val a = j.getJSONArray("groups")
+        for (i in 0 until a.length()) held[start + i] = Group.of(a.getJSONObject(i))
+    }
+
+    private suspend fun openView(): JSONObject {
         if (closed) throw ViewException("closed")
         val libs = libs
         val spec = spec.toString()
-        var first = parse(withContext(io) { api.groupOpen(libs, spec, 0, 500) })
+        return parse(withContext(io) { api.groupOpen(libs, spec, 0, pageSize.toLong()) })
+    }
+
+    /** Opens the view; reads all its groups (all of one version) if they are few, else its first page. */
+    private suspend fun openAndRead() {
+        var first = openView()
         repeat(6) {
             view = first.getLong("view")
             val ver = first.getLong("version")
-            val total = first.getInt("total")
-            val all = ArrayList<Group>()
-            take(first, all)
+            val n = first.getInt("total")
+            held.clear()
+            store(first)
+            if (n > wholeLimit) {
+                whole = false
+                viewVersion = ver
+                total = n
+                recent.add(0)
+                return
+            }
+            whole = true
             var same = true
-            while (all.size < total && same) {
+            while (held.size < n && same) {
                 val v = view
-                val at = all.size.toLong()
+                val at = held.size.toLong()
                 val j = try {
-                    parse(withContext(io) { api.groupRead(v, at, 500) })
+                    parse(withContext(io) { api.groupRead(v, at, pageSize.toLong()) })
                 } catch (e: ViewException) {
                     if (!isGone(e)) throw e
                     // The view went: begin again with a new one.
-                    first = parse(withContext(io) { api.groupOpen(libs, spec, 0, 500) })
+                    first = openView()
                     same = false
                     null
                 }
@@ -394,15 +449,15 @@ class GroupSource(
                 if (j.getLong("version") != ver || j.getJSONArray("groups").length() == 0) {
                     // It changed while reading (or ended short): begin again at the newer version.
                     val v2 = view
-                    first = parse(withContext(io) { api.groupRead(v2, 0, 500) })
+                    first = parse(withContext(io) { api.groupRead(v2, 0, pageSize.toLong()) })
                     same = false
                 } else {
-                    take(j, all)
+                    store(j)
                 }
             }
             if (same) {
                 viewVersion = ver
-                groups = all
+                total = n
                 return
             }
         }
@@ -411,58 +466,176 @@ class GroupSource(
 
     suspend fun open() {
         openAndRead()
-        version += 1
+        publish()
     }
 
-    suspend fun waitAndApply(timeoutMs: Long) {
-        if (view < 0 || closed) return
-        val v = view
-        val sent = viewVersion
-        val answer = try {
-            parse(withContext(io) { api.groupWait(v, sent, 0, 500, timeoutMs) })
+    private fun valid(page: Int) = page == 0 || page * pageSize < total
+
+    private fun complete(page: Int): Boolean {
+        val from = page * pageSize
+        val to = minOf(total, from + pageSize)
+        return (from until to).all { held.containsKey(it) }
+    }
+
+    /** Reads [page]; if the daemon forgot the view, opens it anew and reads again. */
+    private suspend fun loadPage(page: Int) {
+        suspend fun once(): JSONObject {
+            val v = view
+            return parse(withContext(io) { api.groupRead(v, (page * pageSize).toLong(), pageSize.toLong()) })
+        }
+        val j = try {
+            once()
         } catch (e: ViewException) {
-            if (closed) return
             if (!isGone(e)) throw e
-            open()
-            return
+            openAndRead()
+            if (whole) return
+            once()
         }
+        val ver = j.getLong("version")
+        if (ver < viewVersion) return
+        if (ver > viewVersion) {
+            held.clear()
+            viewVersion = ver
+        }
+        total = j.getInt("total")
+        store(j)
+    }
+
+    private suspend fun fill(pages: List<Int>) {
+        repeat(6) {
+            if (closed || whole) return
+            val missing = pages.filter { valid(it) && !complete(it) }
+            if (missing.isEmpty()) return
+            for (p in missing) if (valid(p) && !complete(p)) loadPage(p)
+        }
+    }
+
+    /** Windowed: makes the page of [pos] and its neighbours held, and lets the least recent pages go. Whole: nothing to do. */
+    suspend fun ensure(pos: Int) {
         if (closed) return
-        val reset = answer.optJSONObject("reset")
-        if (reset != null) {
-            // A reset is a whole window of one version; take it, then the rest if there is more.
-            val all = ArrayList<Group>()
-            take(reset, all)
-            if (all.size < reset.getInt("total")) openAndRead() else {
-                viewVersion = reset.getLong("version")
-                groups = all
-            }
-            version += 1
-            return
+        if (view < 0) open()
+        wantedPos = -1
+        if (whole) return
+        val centre = pos.coerceAtLeast(0) / pageSize
+        lastPage = centre
+        var changed = false
+        val wanted = ((centre - 1)..(centre + 1)).filter { it >= 0 && valid(it) }
+        for (p in wanted) {
+            recent.remove(p)
+            recent.add(p)
         }
-        val newVersion = answer.getLong("version")
-        if (newVersion == viewVersion) return
-        val list = groups.toMutableList()
-        val ops = answer.getJSONArray("ops")
+        if (wanted.any { !complete(it) }) {
+            fill(wanted)
+            changed = true
+        }
+        while (recent.size > keepPages) {
+            val old = recent.first()
+            recent.remove(old)
+            held.subMap(old * pageSize, old * pageSize + pageSize).clear()
+            changed = true
+        }
+        if (changed) publish()
+    }
+
+    /** Loads what [get] found missing. */
+    suspend fun ensureWanted() {
+        val w = wantedPos
+        if (w >= 0) ensure(w)
+    }
+
+    private fun shift(from: Int, by: Int) {
+        val moved = held.tailMap(from, true).toList()
+        for ((k, _) in moved) held.remove(k)
+        for ((k, v) in moved) held[k + by] = v
+    }
+
+    /** Applies the ops; false when one can't be told (an upsert where no group is held, above held ones). */
+    private fun apply(ops: JSONArray): Boolean {
         for (i in 0 until ops.length()) {
             val op = ops.getJSONObject(i)
             val pos = op.getInt("pos")
             when (op.getString("op")) {
                 "upsert" -> {
                     val g = Group.of(op.getJSONObject("group"))
-                    if (pos < list.size && list[pos].value == g.value) list[pos] = g else list.add(pos.coerceAtMost(list.size), g)
+                    val here = held[pos]
+                    when {
+                        here != null && here.value == g.value -> held[pos] = g
+                        here != null || whole -> {
+                            shift(pos, 1)
+                            held[pos] = g
+                        }
+                        // Not held: a replace or an insert. Nothing held after it: no matter.
+                        held.isEmpty() || held.lastKey() < pos -> {}
+                        else -> return false
+                    }
                 }
-                "remove" -> if (pos < list.size) list.removeAt(pos)
+                "remove" -> {
+                    held.remove(pos)
+                    shift(pos + 1, -1)
+                }
             }
         }
+        return true
+    }
+
+    suspend fun waitAndApply(timeoutMs: Long) {
+        if (view < 0 || closed) return
+        val v = view
+        val sent = viewVersion
+        val from = if (whole) 0L else (maxOf(0, lastPage - 1) * pageSize).toLong()
+        val answer = try {
+            parse(withContext(io) { api.groupWait(v, sent, from, 3L * pageSize, timeoutMs) })
+        } catch (e: ViewException) {
+            if (closed) return
+            if (!isGone(e)) throw e
+            reopen()
+            return
+        }
+        if (closed) return
+        val reset = answer.optJSONObject("reset")
+        if (reset != null) {
+            if (whole && reset.getInt("total") > reset.getJSONArray("groups").length()) {
+                reopen()
+                return
+            }
+            held.clear()
+            viewVersion = reset.getLong("version")
+            total = reset.getInt("total")
+            store(reset)
+            fill(recent.toList())
+            publish()
+            return
+        }
+        val newVersion = answer.getLong("version")
+        if (viewVersion != sent || newVersion == viewVersion) return
+        val known = apply(answer.getJSONArray("ops"))
         viewVersion = newVersion
-        groups = list
-        version += 1
+        total = answer.getInt("total")
+        if (!known) held.clear()
+        held.tailMap(total, true).clear()
+        fill(recent.toList())
+        publish()
+    }
+
+    /** Opens anew (the daemon forgot the view), letting the old one go. */
+    private suspend fun reopen() {
+        val old = view
+        view = -1
+        if (old >= 0) withContext(io) { runCatching { api.groupClose(old) } }
+        val pages = recent.toList()
+        openAndRead()
+        if (!whole) {
+            recent.addAll(pages)
+            fill(pages)
+        }
+        publish()
     }
 
     fun close() {
         closed = true
         if (view >= 0) api.groupClose(view)
         view = -1
+        held.clear()
     }
 
     /** As [close], from Main: the blocking call on [io]. */
@@ -470,6 +643,7 @@ class GroupSource(
         closed = true
         val v = view
         view = -1
+        held.clear()
         if (v >= 0) withContext(io) { api.groupClose(v) }
     }
 }
