@@ -16,6 +16,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+pub mod views;
+
 use libvork::{AttrValue, Client, RecordView, Request, Response};
 use sha2::{Digest, Sha256};
 
@@ -308,6 +310,8 @@ impl Cover {
 pub struct Album {
     /// [`album_key`]; "" for the tracks without an album.
     pub key: String,
+    /// The `audio.albumkey` its tracks carry (derived keys); "" when they have none.
+    pub group: String,
     pub name: String,
     pub artist: String,
     pub year: Option<i64>,
@@ -373,8 +377,11 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
             }
             None => (String::new(), "Other tracks".to_string(), String::new()),
         };
-        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), name, artist, year: None, cover: None, artist_cover: None, tracks: Vec::new() });
+        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), group: String::new(), name, artist, year: None, cover: None, artist_cover: None, tracks: Vec::new() });
         a.year = a.year.or(t.year);
+        if a.group.is_empty() {
+            a.group = r.text("audio.albumkey").unwrap_or_default();
+        }
         if a.cover.is_none() && !key.is_empty() {
             let found = by_key.get(&key).copied().or_else(|| by_folder.get(&(t.ns.clone(), t.folder().to_string())).map(|(_, r)| *r));
             a.cover = found.and_then(Cover::of);
@@ -410,6 +417,15 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
         (x.key.is_empty(), sort_name(&x.artist), x.year.unwrap_or(0), x.name.to_lowercase()).cmp(&(y.key.is_empty(), sort_name(&y.artist), y.year.unwrap_or(0), y.name.to_lowercase()))
     });
     out
+}
+
+/// The album of `recs` (tracks, cue sheets and images read for it) whose
+/// tracks carry `audio.albumkey` `key`; cue sheets cut a whole-album file into
+/// its parts.
+pub fn album_of_records(recs: &[Rec], key: &str) -> Option<Album> {
+    // The folder's other tracks (another album's) are not this album's.
+    let own: Vec<Rec> = recs.iter().filter(|r| !r.is_audio() || r.text("audio.albumkey").as_deref() == Some(key)).cloned().collect();
+    albums_of(&own).into_iter().find(|a| a.group == key)
 }
 
 /// An artist as sorted: without a leading "The ".
@@ -514,6 +530,56 @@ impl Library {
     pub fn records(&self, ns: &str) -> Result<Vec<Rec>, String> {
         let mut c = self.client()?;
         Ok(self.cached(&mut c, ns, vec!["has:path".into()])?.iter().map(|r| Rec::from_view(ns, r)).collect())
+    }
+
+    /// The album whose tracks carry `audio.albumkey` `key` in any of
+    /// `libraries`: its tracks, then the images and cue sheets of their folders.
+    pub fn album(&self, libraries: &[String], key: &str) -> Result<Option<Album>, String> {
+        let mut c = self.client()?;
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut folders: Vec<(String, String)> = Vec::new();
+        for ns in libraries {
+            let found = self.cached(&mut c, ns, vec![views::MUSIC_FILTER.to_string(), views::quoted("audio.albumkey", key)])?;
+            for r in &found {
+                let rec = Rec::from_view(ns, r);
+                let folder = rec.path().rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default();
+                if !folders.contains(&(ns.clone(), folder.clone())) {
+                    folders.push((ns.clone(), folder));
+                }
+                recs.push(rec);
+            }
+        }
+        for (ns, folder) in &folders {
+            let term = if folder.is_empty() { "has:path".to_string() } else { views::quoted("path^", &format!("{folder}/")) };
+            for r in self.cached(&mut c, ns, vec![term])? {
+                let rec = Rec::from_view(ns, &r);
+                if !recs.iter().any(|x| x.ns == rec.ns && x.id == rec.id) {
+                    recs.push(rec);
+                }
+            }
+        }
+        Ok(album_of_records(&recs, key))
+    }
+
+    /// The best-ranked cover image in `folder` of library `ns` (`names` as
+    /// [`COVER_NAMES`], best first).
+    pub fn folder_cover(&self, ns: &str, folder: &str, names: &[&str]) -> Option<Cover> {
+        let mut c = self.client().ok()?;
+        let term = views::quoted("path^", &format!("{folder}/"));
+        let found = self.cached(&mut c, ns, vec![term]).ok()?;
+        let in_folder = |r: &Rec| r.path().rsplit_once('/').map(|(f, _)| f == folder).unwrap_or(false);
+        found
+            .iter()
+            .map(|r| Rec::from_view(ns, r))
+            .filter(|r| r.is_image() && in_folder(r))
+            .filter_map(|r| {
+                let path = r.path();
+                let file = path.rsplit('/').next().unwrap_or("");
+                let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file).to_lowercase();
+                Some((names.iter().position(|n| *n == stem)?, r))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .and_then(|(_, r)| Cover::of(&r))
     }
 
     /// A query's answer through the program's cache: what changed since it
