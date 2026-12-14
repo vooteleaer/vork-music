@@ -16,6 +16,16 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
+ * The file the core keeps its query answers in (ADR-0040), in [dir]. The
+ * app before live views (ADR-0041) kept whole libraries' answers in
+ * `queries.bin`: that file is deleted, never loaded.
+ */
+fun queryCacheFile(dir: java.io.File): java.io.File {
+    java.io.File(dir, "queries.bin").delete()
+    return java.io.File(dir, "queries-2.bin")
+}
+
+/**
  * vØrk storage, which this app uses through the vØrk storage app
  * (org.vork.storage): vorkd runs there, on the node of the vØrk app
  * (org.vork.net), and its sockets are out of this app's reach, so the
@@ -42,7 +52,7 @@ object Vork {
     fun start(context: Context) {
         this.context = context.applicationContext
         Core.init(Vork::class.java)
-        Core.keepQueryCache(java.io.File(this.context.cacheDir, "queries.bin").path)
+        Core.keepQueryCache(queryCacheFile(this.context.cacheDir).path)
     }
 
     private val connection = object : ServiceConnection {
