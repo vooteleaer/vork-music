@@ -16,13 +16,26 @@ const ROW_KEYS: &[&str] = &[
 /// What a group's representative row carries.
 const GROUP_KEYS: &[&str] = &["file.album", "file.artist", "file.year", "path", "block:cover", "block:artist"];
 
+/// Audio files, by what the extractor of any version gives them.
+const FILE_TERMS: &[&str] = &["has:path", "mime^=audio/"];
+
+/// The terms finding an image saved as the cover of the album `album` by
+/// `artist` (`cover.album` = [`crate::album_key`]).
+pub fn cover_terms(artist: &str, album: &str) -> Vec<String> {
+    vec![quoted("cover.album", &crate::album_key(artist, album))]
+}
+
 /// A row view the app opens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Spec {
-    /// Every song by title, optionally narrowed by a search.
-    Songs { search: String },
+    /// Every song by title, optionally narrowed by a search and to the starred ones.
+    Songs { search: String, starred: bool },
     /// The music filter alone, for a count (a window of length 0).
     Library,
+    /// Every audio file with a path, derived keys or not, for a count: a
+    /// library whose owner's extractor is older has these but no music
+    /// (Review Focus 1).
+    Files,
 }
 
 /// A group view the app opens.
@@ -60,8 +73,15 @@ fn terms_with(extra: Vec<String>) -> Vec<String> {
 /// The `ViewOpen` for `spec`.
 pub fn view_request(libraries: &[String], spec: &Spec, pos: u64, len: u64) -> Request {
     let (terms, len) = match spec {
-        Spec::Songs { search } => (terms_with(search_terms(search)), len),
+        Spec::Songs { search, starred } => {
+            let mut extra = search_terms(search);
+            if *starred {
+                extra.push("favorite=true".to_string());
+            }
+            (terms_with(extra), len)
+        }
         Spec::Library => (terms_with(vec![]), 0),
+        Spec::Files => (strings(FILE_TERMS), 0),
     };
     Request::ViewOpen {
         libraries: libraries.to_vec(),
@@ -236,7 +256,7 @@ mod tests {
         assert_eq!(key, "audio.albumkey");
         assert_eq!(terms, vec!["file.kind=music".to_string(), "sort.artist=\"queen\"".to_string()]);
 
-        let Request::ViewOpen { terms, order, blocks, window, .. } = view_request(&libs(), &Spec::Songs { search: "bohemian rh".into() }, 5, 200) else { panic!() };
+        let Request::ViewOpen { terms, order, blocks, window, .. } = view_request(&libs(), &Spec::Songs { search: "bohemian rh".into(), starred: false }, 5, 200) else { panic!() };
         assert_eq!(terms, vec!["file.kind=music", "find^=bohemian", "find^=rh"]);
         assert_eq!(order, vec!["sort.title", "file.artist"]);
         assert!(blocks);
@@ -244,6 +264,23 @@ mod tests {
 
         let Request::ViewOpen { window, .. } = view_request(&libs(), &Spec::Library, 3, 50) else { panic!() };
         assert_eq!(window, WindowSpec::Start { pos: 3, len: 0 });
+
+        let Request::ViewOpen { terms, .. } = view_request(&libs(), &Spec::Songs { search: "x love".into(), starred: true }, 0, 200) else { panic!() };
+        assert_eq!(terms, vec!["file.kind=music", "find^=love", "favorite=true"]);
+    }
+
+    /// Review Focus 1: a library's audio files with a path, whether or not they carry derived keys.
+    #[test]
+    fn library_counts_include_unsorted_audio() {
+        let Request::ViewOpen { terms, window, .. } = view_request(&libs(), &Spec::Files, 0, 200) else { panic!() };
+        assert_eq!(terms, vec!["has:path", "mime^=audio/"]);
+        assert!(!terms.iter().any(|t| t.starts_with("file.kind")), "files without derived keys count too");
+        assert_eq!(window, WindowSpec::Start { pos: 0, len: 0 });
+    }
+
+    #[test]
+    fn album_cover_terms() {
+        assert_eq!(cover_terms("X", "Y"), vec!["cover.album=\"ce3890a816f5237a17aa\"".to_string()]);
     }
 
     #[test]

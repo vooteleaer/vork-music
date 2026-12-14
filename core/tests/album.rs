@@ -33,3 +33,25 @@ fn album_from_cue_sheet() {
     assert_eq!(a.cover.as_ref().map(|c| c.thumb.as_str()), Some("thumb"));
     assert!(album_of_records(&recs, "NONE").is_none());
 }
+
+#[test]
+fn folder_scans_skip_root_level_tracks() {
+    use vork_music_core::folder_scans;
+    let recs = vec![
+        rec("a", &[("path", s("/loose.flac")), ("audio.albumkey", s("K"))], &["c1"]),
+        rec("b", &[("path", s("bare.flac")), ("audio.albumkey", s("K"))], &["c2"]),
+        rec("c", &[("path", s("/Artist/Album/01 - x.flac")), ("audio.albumkey", s("K"))], &["c3"]),
+        rec("d", &[("path", s("/Artist/Album/02 - y.flac")), ("audio.albumkey", s("K"))], &["c4"]),
+    ];
+    // A track at the library's root has no folder of its own: scanning "" would read the whole library.
+    assert_eq!(folder_scans(&recs), vec![("music".to_string(), "/Artist/Album".to_string())]);
+}
+
+#[test]
+fn folder_scan_keeps_only_the_folders_own_files() {
+    use vork_music_core::in_folder;
+    let r = |p: &str| rec("x", &[("path", s(p))], &["c"]);
+    assert!(in_folder(&r("/A/B/cover.jpg"), "/A/B"));
+    assert!(!in_folder(&r("/A/B/Live/cover.jpg"), "/A/B"), "a subfolder is another album's");
+    assert!(!in_folder(&r("/A/Bx/cover.jpg"), "/A/B"));
+}

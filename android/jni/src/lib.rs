@@ -8,7 +8,6 @@
 #![cfg(unix)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::os::fd::FromRawFd;
 use std::sync::OnceLock;
 
@@ -65,7 +64,7 @@ fn track_json(t: &Track) -> Value {
 
 fn album_json(a: &Album) -> Value {
     json!({
-        "key": a.key, "group": a.group, "name": a.name, "artist": a.artist, "year": a.year,
+        "key": a.key, "group": a.group, "sortArtist": a.sort_artist, "name": a.name, "artist": a.artist, "year": a.year,
         "cover": a.cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
         "artistCover": a.artist_cover.as_ref().map(|c| json!({ "ns": c.ns, "thumb": c.thumb, "full": c.full })),
         "tracks": a.tracks.iter().map(track_json).collect::<Vec<_>>(),
@@ -119,12 +118,15 @@ fn groups_json(g: &Groups) -> Value {
     json!({ "view": g.view, "version": g.version, "total": g.total, "start": g.start, "groups": g.groups.iter().map(group_json).collect::<Vec<_>>() })
 }
 
-/// A row view's spec as Kotlin gives it: `{"songs": "<search>"}` or `{"library": true}`.
+/// A row view's spec as Kotlin gives it: `{"songs": "<search>", "starred"?: true}`,
+/// `{"library": true}` or `{"files": true}`.
 fn spec_of(v: &Value) -> Result<Spec, String> {
     if let Some(search) = v["songs"].as_str() {
-        Ok(Spec::Songs { search: search.to_string() })
+        Ok(Spec::Songs { search: search.to_string(), starred: v["starred"].as_bool() == Some(true) })
     } else if v["library"].as_bool() == Some(true) {
         Ok(Spec::Library)
+    } else if v["files"].as_bool() == Some(true) {
+        Ok(Spec::Files)
     } else {
         Err("unknown view spec".into())
     }
@@ -245,7 +247,7 @@ pub extern "system" fn Java_org_vork_music_Core_groupClose<'l>(_: JNIEnv<'l>, _:
 }
 
 /// The album whose tracks carry `audio.albumkey` `key` in `libraries` (a JSON
-/// array), as `albums` gives an album plus its `group`; `null` when there is none.
+/// array): `{key, group, sortArtist, name, artist, year, cover, artistCover, tracks}`; `null` when there is none.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_music_Core_album<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, key: JString<'l>) -> jstring {
     let libraries = list(&mut env, &libraries);
@@ -268,6 +270,16 @@ pub extern "system" fn Java_org_vork_music_Core_folderCover<'l>(mut env: JNIEnv<
     out(&mut env, r.to_string())
 }
 
+/// An album's cover (`libraries` a JSON array): one saved for album `album`
+/// by `artist`, else the best image in `folder` of `ns`: `{ns, thumb, full}` or `null`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_music_Core_albumCover<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, ns: JString<'l>, artist: JString<'l>, album: JString<'l>, folder: JString<'l>) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let (ns, artist, album, folder) = (arg(&mut env, &ns), arg(&mut env, &artist), arg(&mut env, &album), arg(&mut env, &folder));
+    let r = with(|l| l.album_cover(&libraries, &ns, &artist, &album, &folder)).map(|c| cover_json(&c)).unwrap_or(Value::Null);
+    out(&mut env, r.to_string())
+}
+
 /// Called once: the class whose static `connect()` gives connections.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_music_Core_init<'l>(env: JNIEnv<'l>, _: JClass<'l>, vork: JClass<'l>) {
@@ -284,17 +296,6 @@ pub extern "system" fn Java_org_vork_music_Core_init<'l>(env: JNIEnv<'l>, _: JCl
 pub extern "system" fn Java_org_vork_music_Core_libraries<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
     let r = with(|l| match l.libraries() {
         Ok(names) => Value::Array(names.iter().map(|n| json!({ "name": n, "writable": l.writable(n) })).collect()),
-        Err(e) => json!({ "error": e }),
-    });
-    out(&mut env, r.to_string())
-}
-
-/// The albums of library `ns` (each with its tracks and cover), or `{"error"}`.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_music_Core_albums<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, ns: JString<'l>) -> jstring {
-    let ns = arg(&mut env, &ns);
-    let r = with(|l| match l.records(&ns) {
-        Ok(recs) => Value::Array(vork_music_core::albums_of(&recs).iter().map(album_json).collect()),
         Err(e) => json!({ "error": e }),
     });
     out(&mut env, r.to_string())
@@ -329,14 +330,6 @@ pub extern "system" fn Java_org_vork_music_Core_setFavorite<'l>(mut env: JNIEnv<
     out(&mut env, r.err().unwrap_or_default())
 }
 
-/// Each library's change count (`libraries` a JSON array): `{name: count}`.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_music_Core_changeCounts<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
-    let libraries: Vec<String> = serde_json::from_str(&arg(&mut env, &libraries)).unwrap_or_default();
-    let r = with(|l| json!(l.change_counts(&libraries)));
-    out(&mut env, r.to_string())
-}
-
 /// Where the core's own panics are written (ADR-0036): `dir`, each report
 /// starting with `header`; the app sends them to vØrk storage at its next start.
 #[no_mangle]
@@ -360,15 +353,6 @@ pub extern "system" fn Java_org_vork_music_Core_crashDir<'l>(mut env: JNIEnv<'l>
 pub extern "system" fn Java_org_vork_music_Core_crashReport<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, kind: JString<'l>, source: JString<'l>, text: JString<'l>) -> jboolean {
     let (kind, source, text) = (arg(&mut env, &kind), arg(&mut env, &source), arg(&mut env, &text));
     with(|l| l.crash_report(&kind, &source, &text).is_ok()) as jboolean
-}
-
-/// Waits until a library in `known` (`{name: count}`) changes, for at most
-/// `timeout_ms`: `{"changed", "known"}`, the counts brought up to date.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_music_Core_waitChange<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, known: JString<'l>, timeout_ms: jlong) -> jstring {
-    let mut known: HashMap<String, u64> = serde_json::from_str(&arg(&mut env, &known)).unwrap_or_default();
-    let changed = with(|l| l.wait_change(&mut known, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
-    out(&mut env, json!({ "changed": changed, "known": known }).to_string())
 }
 
 /// Keeps libvork's query cache in `path` (the app's cache folder), so the

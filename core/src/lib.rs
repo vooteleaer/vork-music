@@ -312,6 +312,8 @@ pub struct Album {
     pub key: String,
     /// The `audio.albumkey` its tracks carry (derived keys); "" when they have none.
     pub group: String,
+    /// The `sort.artist` its tracks carry (an artist's screen opens by it); "" when they have none.
+    pub sort_artist: String,
     pub name: String,
     pub artist: String,
     pub year: Option<i64>,
@@ -377,10 +379,13 @@ pub fn albums_of(recs: &[Rec]) -> Vec<Album> {
             }
             None => (String::new(), "Other tracks".to_string(), String::new()),
         };
-        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), group: String::new(), name, artist, year: None, cover: None, artist_cover: None, tracks: Vec::new() });
+        let a = albums.entry(key.clone()).or_insert_with(|| Album { key: key.clone(), group: String::new(), sort_artist: String::new(), name, artist, year: None, cover: None, artist_cover: None, tracks: Vec::new() });
         a.year = a.year.or(t.year);
         if a.group.is_empty() {
             a.group = r.text("audio.albumkey").unwrap_or_default();
+        }
+        if a.sort_artist.is_empty() {
+            a.sort_artist = r.text("sort.artist").unwrap_or_default();
         }
         if a.cover.is_none() && !key.is_empty() {
             let found = by_key.get(&key).copied().or_else(|| by_folder.get(&(t.ns.clone(), t.folder().to_string())).map(|(_, r)| *r));
@@ -426,6 +431,33 @@ pub fn album_of_records(recs: &[Rec], key: &str) -> Option<Album> {
     // The folder's other tracks (another album's) are not this album's.
     let own: Vec<Rec> = recs.iter().filter(|r| !r.is_audio() || r.text("audio.albumkey").as_deref() == Some(key)).cloned().collect();
     albums_of(&own).into_iter().find(|a| a.group == key)
+}
+
+/// The folder of a record's path ("" at the library's root).
+fn folder_of(r: &Rec) -> String {
+    r.path().rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default()
+}
+
+/// Whether `r` lies in `folder` itself (not in a folder below it).
+pub fn in_folder(r: &Rec, folder: &str) -> bool {
+    folder_of(r) == folder
+}
+
+/// The folders an album's tracks `found` lie in, by library, to read their
+/// covers and cue sheets from. A track at a library's root has none: reading
+/// its "folder" would read the whole library.
+pub fn folder_scans(found: &[Rec]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for r in found {
+        let folder = folder_of(r);
+        if folder.trim_matches('/').is_empty() {
+            continue;
+        }
+        if !out.iter().any(|(ns, f)| *ns == r.ns && *f == folder) {
+            out.push((r.ns.clone(), folder));
+        }
+    }
+    out
 }
 
 /// An artist as sorted: without a leading "The ".
@@ -526,34 +558,20 @@ impl Library {
         }
     }
 
-    /// The files in library `ns` (records with a path: tracks and covers).
-    pub fn records(&self, ns: &str) -> Result<Vec<Rec>, String> {
-        let mut c = self.client()?;
-        Ok(self.cached(&mut c, ns, vec!["has:path".into()])?.iter().map(|r| Rec::from_view(ns, r)).collect())
-    }
-
     /// The album whose tracks carry `audio.albumkey` `key` in any of
-    /// `libraries`: its tracks, then the images and cue sheets of their folders.
+    /// `libraries`: its tracks, then the images and cue sheets of their
+    /// folders (only those folders' own files; none for a track at the root).
     pub fn album(&self, libraries: &[String], key: &str) -> Result<Option<Album>, String> {
         let mut c = self.client()?;
         let mut recs: Vec<Rec> = Vec::new();
-        let mut folders: Vec<(String, String)> = Vec::new();
         for ns in libraries {
             let found = self.cached(&mut c, ns, vec![views::MUSIC_FILTER.to_string(), views::quoted("audio.albumkey", key)])?;
-            for r in &found {
-                let rec = Rec::from_view(ns, r);
-                let folder = rec.path().rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default();
-                if !folders.contains(&(ns.clone(), folder.clone())) {
-                    folders.push((ns.clone(), folder));
-                }
-                recs.push(rec);
-            }
+            recs.extend(found.iter().map(|r| Rec::from_view(ns, r)));
         }
-        for (ns, folder) in &folders {
-            let term = if folder.is_empty() { "has:path".to_string() } else { views::quoted("path^", &format!("{folder}/")) };
-            for r in self.cached(&mut c, ns, vec![term])? {
-                let rec = Rec::from_view(ns, &r);
-                if !recs.iter().any(|x| x.ns == rec.ns && x.id == rec.id) {
+        for (ns, folder) in folder_scans(&recs) {
+            for r in self.cached(&mut c, &ns, vec![views::quoted("path^", &format!("{folder}/"))])? {
+                let rec = Rec::from_view(&ns, &r);
+                if in_folder(&rec, &folder) && !recs.iter().any(|x| x.ns == rec.ns && x.id == rec.id) {
                     recs.push(rec);
                 }
             }
@@ -562,16 +580,19 @@ impl Library {
     }
 
     /// The best-ranked cover image in `folder` of library `ns` (`names` as
-    /// [`COVER_NAMES`], best first).
+    /// [`COVER_NAMES`], best first). None for the library's root (that would
+    /// read the whole library).
     pub fn folder_cover(&self, ns: &str, folder: &str, names: &[&str]) -> Option<Cover> {
+        if folder.trim_matches('/').is_empty() {
+            return None;
+        }
         let mut c = self.client().ok()?;
         let term = views::quoted("path^", &format!("{folder}/"));
         let found = self.cached(&mut c, ns, vec![term]).ok()?;
-        let in_folder = |r: &Rec| r.path().rsplit_once('/').map(|(f, _)| f == folder).unwrap_or(false);
         found
             .iter()
             .map(|r| Rec::from_view(ns, r))
-            .filter(|r| r.is_image() && in_folder(r))
+            .filter(|r| r.is_image() && in_folder(r, folder))
             .filter_map(|r| {
                 let path = r.path();
                 let file = path.rsplit('/').next().unwrap_or("");
@@ -580,6 +601,24 @@ impl Library {
             })
             .min_by_key(|(rank, _)| *rank)
             .and_then(|(_, r)| Cover::of(&r))
+    }
+
+    /// An album's cover as `albums_of` finds one: an image saved for it
+    /// (`cover.album`) in any of `libraries`, else the best one in its
+    /// `folder` of `ns`. None: the caller takes the cover vork-classify
+    /// fetched (`block:cover`), if any.
+    pub fn album_cover(&self, libraries: &[String], ns: &str, artist: &str, album: &str, folder: &str) -> Option<Cover> {
+        if !album.trim().is_empty() {
+            if let Ok(mut c) = self.client() {
+                for lib in libraries {
+                    let Ok(found) = self.cached(&mut c, lib, views::cover_terms(artist, album)) else { continue };
+                    if let Some(cover) = found.iter().map(|r| Rec::from_view(lib, r)).filter(|r| r.is_image()).find_map(|r| Cover::of(&r)) {
+                        return Some(cover);
+                    }
+                }
+            }
+        }
+        self.folder_cover(ns, folder, COVER_NAMES)
     }
 
     /// A query's answer through the program's cache: what changed since it
@@ -616,44 +655,6 @@ impl Library {
         let (attrs, unset) = if on { (vec![("favorite".to_string(), AttrValue::Bool(true))], vec![]) } else { (vec![], vec!["favorite".to_string()]) };
         // A cue track's favourite is its file's.
         self.request(Request::RecordSet { ns: ns.into(), id: record_id(id).into(), attrs, unset, data: None }).map(|_| ())
-    }
-
-    /// Each library's change count: a front end reads again when these differ.
-    pub fn change_counts(&self, libraries: &[String]) -> HashMap<String, u64> {
-        let Ok(mut c) = self.client() else { return HashMap::new() };
-        libraries
-            .iter()
-            .filter_map(|ns| match self.rt.block_on(c.call(Request::Watch { ns: ns.clone(), since: 0, timeout_ms: 0 })) {
-                Ok(Response::Changed { count }) => Some((ns.clone(), count)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Waits until one of the libraries in `known` (with their change counts)
-    /// changes, for at most `timeout`: whether one did, the counts in `known`
-    /// brought up to date.
-    pub fn wait_change(&self, known: &mut HashMap<String, u64>, timeout: std::time::Duration) -> bool {
-        let watches: Vec<_> = known.iter().filter_map(|(ns, n)| self.client().ok().map(|c| (c, ns.clone(), *n))).collect();
-        if watches.is_empty() {
-            std::thread::sleep(timeout.min(std::time::Duration::from_secs(5)));
-            return false;
-        }
-        match self.rt.block_on(libvork::watch_any(watches, timeout)) {
-            Ok(Some((ns, count))) => {
-                known.insert(ns, count);
-                // Changes come in bursts (a sync merging many): one read for them all.
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let libraries: Vec<String> = known.keys().cloned().collect();
-                known.extend(self.change_counts(&libraries));
-                true
-            }
-            Ok(None) => false,
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                false
-            }
-        }
     }
 }
 
